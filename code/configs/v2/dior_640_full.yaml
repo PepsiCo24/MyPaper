@@ -1,0 +1,5 @@
+_base_: ../dior_ours.yaml
+data: {train_split: train, skip_empty: false, expected_train: 18770}
+# FINAL_PROTOCOL.md, DIOR 100ep and 800ft use the same five RPN anchors per location.
+model: {version: v2, backbone: resnet50, aspect_ratios: [0.25, 0.5, 1.0, 2.0, 4.0]}
+train: {output_dir: results, frozen_protocol: true, stage: dior_640, epochs: 100}

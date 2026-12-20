@@ -1,0 +1,23 @@
+# 本地试点（Mac M5 / CPU）：640px、有效 batch 8、每轮 800 iter、6 轮
+# 用途：验证修复后的锚点能正常收敛，产出学习曲线；完整 100 轮请放到 GPU 机器上跑
+_base_: base.yaml
+data:
+  dataset: DIOR
+  num_workers: 2
+  max_val_samples: 400
+  max_test_samples: 400
+model:
+  name: ours_fasterrcnn
+  backbone: resnet50
+  size: 640
+  anchor_sizes: [32, 64, 128, 256, 512]
+train:
+  epochs: 6
+  warmup_epochs: 0
+  batch_size: 2
+  accumulate: 4
+  max_iters_per_epoch: 800
+  eval_every: 2
+  device: cpu
+  log_interval: 50
+  output_dir: results/DIOR/pilot

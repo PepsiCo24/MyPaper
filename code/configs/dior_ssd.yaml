@@ -1,0 +1,12 @@
+# 基线: SSD300 (输入 320x320)
+_base_: base.yaml
+data:
+  dataset: DIOR
+  train_size: [320, 320]
+  test_size: [320, 320]
+model:
+  name: ssd
+  size: 320
+train:
+  output_dir: results/DIOR/ssd
+  batch_size: 8

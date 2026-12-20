@@ -1,0 +1,4 @@
+_base_: ../hrrsd_ours.yaml
+data: {train_split: trainval, skip_empty: false, expected_train: 10818}
+model: {version: v2, backbone: resnet101}
+train: {output_dir: results, frozen_protocol: true, stage: hrrsd_640, epochs: 200}

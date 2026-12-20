@@ -1,0 +1,334 @@
+"""训练与评估引擎。"""
+from __future__ import annotations
+
+import json
+import os
+import random
+from typing import Dict
+from uuid import uuid4
+
+import numpy as np
+import torch
+from torch.utils.data import ConcatDataset, DataLoader
+
+from ..data.dataset import (CocoDetectionDataset, build_eval_transforms,
+                            build_train_transforms, collate_fn)
+from ..metrics import DetectionEvaluator
+from ..models.detectors import build_model
+from ..utils.config import Config, configure_run, save_config
+from .versions import check_protocol, checkpoint_model, initialize, managed
+from ..utils.misc import (CsvLogger, Timer, count_parameters, load_checkpoint,
+                          save_checkpoint, set_seed, setup_logger)
+
+
+def _device(name: str = "auto") -> torch.device:
+    if name and name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _ann_dir(cfg: Config) -> str:
+    path = str(cfg.data.annotations_dir)
+    try:
+        return path.format(dataset=cfg.data.dataset)
+    except (KeyError, IndexError):
+        return path
+
+
+def build_loaders(cfg: Config, logger) -> Dict[str, DataLoader]:
+    ann_dir = _ann_dir(cfg)
+    train_ds = CocoDetectionDataset(
+        os.path.join(ann_dir, "instances_train.json"),
+        transforms=build_train_transforms(cfg.data), skip_empty=bool(cfg.data.get("skip_empty", False)),
+        max_samples=cfg.data.get("max_train_samples"),
+    )
+    val_ds = CocoDetectionDataset(
+        os.path.join(ann_dir, "instances_val.json"),
+        transforms=build_eval_transforms(cfg.data), max_samples=cfg.data.get("max_val_samples"),
+    )
+    if cfg.data.get("train_split") == "trainval":
+        extra = CocoDetectionDataset(os.path.join(ann_dir, "instances_val.json"),
+                                     transforms=build_train_transforms(cfg.data),
+                                     skip_empty=bool(cfg.data.get("skip_empty", False)))
+        if extra.cat_id_to_label != train_ds.cat_id_to_label or extra.classes != train_ds.classes:
+            raise ValueError("Incompatible train/val categories")
+        if set(train_ds.img_ids).intersection(extra.img_ids):
+            raise ValueError("Overlapping train and val image IDs")
+        combined = ConcatDataset([train_ds, extra])
+        combined.classes, combined.num_classes = train_ds.classes, train_ds.num_classes
+        combined.cat_id_to_label = train_ds.cat_id_to_label
+        train_ds = combined
+    if cfg.data.get("expected_train") and len(train_ds) != cfg.data.expected_train:
+        raise ValueError(f"Frozen training count mismatch: {len(train_ds)} vs {cfg.data.expected_train}")
+    test_ds = CocoDetectionDataset(
+        os.path.join(ann_dir, "instances_test.json"),
+        transforms=build_eval_transforms(cfg.data), max_samples=cfg.data.get("max_test_samples"),
+    )
+    num_workers = int(cfg.data.get("num_workers", 0))
+    batch = int(cfg.train.get("batch_size", 4))
+    loaders = {
+        "train": DataLoader(train_ds, batch_size=batch, shuffle=True, num_workers=num_workers,
+                            collate_fn=collate_fn, drop_last=False,
+                            pin_memory=torch.cuda.is_available()),
+        "val": DataLoader(val_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
+                          shuffle=False, num_workers=num_workers, collate_fn=collate_fn),
+        "test": DataLoader(test_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
+                           shuffle=False, num_workers=num_workers, collate_fn=collate_fn),
+    }
+    logger.info(f"数据集: train={len(train_ds)} val={len(val_ds)} test={len(test_ds)} "
+                f"classes={train_ds.num_classes}")
+    return {"loaders": loaders, "datasets": {"train": train_ds, "val": val_ds, "test": test_ds}}
+
+
+@torch.no_grad()
+def evaluate(model, loader, dataset, device, ann_file: str, amp: bool = False) -> Dict:
+    model.eval()
+    label_to_cat = {v: k for k, v in dataset.cat_id_to_label.items()}
+    evaluator = DetectionEvaluator(ann_file, label_to_cat)
+    for images, targets in loader:
+        images = [img.to(device) for img in images]
+        with torch.autocast(device_type=device.type, enabled=amp):
+            outputs = model(images)
+        evaluator.update(outputs, targets)
+    return evaluator.compute()
+
+
+def _param_groups(model, base_lr: float, backbone_lr_scale: float = 1.0):
+    backbone, head = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        (backbone if "backbone" in name else head).append(param)
+    groups = [{"params": head, "lr": base_lr}]
+    if backbone:
+        groups.append({"params": backbone, "lr": base_lr * backbone_lr_scale})
+    return groups
+
+
+def _build_scheduler(optimizer, cfg, steps_per_epoch: int):
+    epochs = int(cfg.train.epochs)
+    kind = str(cfg.train.get("scheduler", "cosine")).lower()
+    if kind == "step":
+        return torch.optim.lr_scheduler.MultiStepLR(
+            optimizer, milestones=cfg.train.get("milestones", [int(epochs * 0.6), int(epochs * 0.85)]),
+            gamma=float(cfg.train.get("gamma", 0.1)))
+    if kind == "none":
+        return None
+    return torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs - int(cfg.train.get("warmup_epochs", 0)), 1),
+        eta_min=float(cfg.train.get("min_lr", 1e-5)))
+
+
+def _rng_state(device):
+    return dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state(device) if device.type == "cuda" else None)
+
+
+def _restore_rng(state, device):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda" and state.get("cuda") is not None:
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
+def train(cfg: Config) -> Dict:
+    cfg = configure_run(cfg)
+    check_protocol(cfg)
+    out_dir = cfg.train.output_dir
+    os.makedirs(out_dir, exist_ok=True)
+    logger = setup_logger(os.path.join(out_dir, "train.log"))
+    set_seed(int(cfg.get("seed", 42)))
+    device = _device(cfg.train.get("device", "auto"))
+    logger.info(f"设备: {device} | 模型: {cfg.model.name} | 数据集: {cfg.data.dataset}")
+
+    built = build_loaders(cfg, logger)
+    loaders, datasets = built["loaders"], built["datasets"]
+    train_ds = datasets["train"]
+    num_classes = train_ds.num_classes + 1
+    model = build_model(cfg.model, num_classes).to(device)
+    restored, stage_source, updates = initialize(cfg, model, train_ds.classes)
+    if stage_source and cfg.train.get("stage") == "dior_800":
+        logger.info(f"DIOR 800 source={stage_source['path']} epoch={stage_source['epochs']} "
+                    f"lr={cfg.train.lr} warmup_epochs={cfg.train.get('warmup_epochs', 0)}")
+    save_config(cfg, os.path.join(out_dir, "config.yaml"))
+    logger.info(f"可训练参数: {count_parameters(model) / 1e6:.2f} M")
+
+    with open(os.path.join(out_dir, "classes.json"), "w", encoding="utf-8") as fp:
+        json.dump({"classes": train_ds.classes,
+                   "cat_id_to_label": {str(k): v for k, v in train_ds.cat_id_to_label.items()}},
+                  fp, ensure_ascii=False, indent=2)
+
+    lr = float(cfg.train.lr)
+    if str(cfg.train.get("optimizer", "sgd")).lower() == "adamw":
+        optimizer = torch.optim.AdamW(_param_groups(model, lr, float(cfg.train.get("backbone_lr_scale", 0.1))),
+                                      weight_decay=float(cfg.train.get("weight_decay", 1e-4)))
+    else:
+        optimizer = torch.optim.SGD(_param_groups(model, lr, float(cfg.train.get("backbone_lr_scale", 0.1))),
+                                    momentum=float(cfg.train.get("momentum", 0.9)),
+                                    weight_decay=float(cfg.train.get("weight_decay", 5e-4)), nesterov=True)
+    scheduler = _build_scheduler(optimizer, cfg, len(loaders["train"]))
+    warmup_iters = int(cfg.train.get("warmup_epochs", 0)) * len(loaders["train"])
+    initial_lrs = [group["lr"] for group in optimizer.param_groups]
+    start_epoch, best_map = 0, -1.0
+    use_amp = bool(cfg.train.get("amp", False)) and device.type == "cuda"
+    scaled = use_amp and managed(cfg)
+    scaler = (torch.amp.GradScaler("cuda", enabled=scaled) if hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=scaled))
+    run_id = uuid4().hex if managed(cfg) else None
+    if managed(cfg):
+        # Keep sampler and worker seeds independent of the number of optional layers.
+        set_seed(int(cfg.get("seed", 42)))
+    resume = cfg.train.get("resume")
+    global_iter = 0
+    if restored is not None:
+        if managed(cfg) or "optimizer" in restored:
+            optimizer.load_state_dict(restored["optimizer"])
+        if managed(cfg):
+            global_iter = restored["stage_steps"]
+            run_id = restored.get("run_id")
+            if scaled and restored.get("scaler"):
+                scaler.load_state_dict(restored["scaler"])
+            if restored.get("rng"):
+                _restore_rng(restored["rng"], device)
+            else:
+                logger.warning("Checkpoint predates RNG state capture. Sample order may differ.")
+            if scheduler is not None:
+                scheduler.load_state_dict(restored["scheduler"])
+        start_epoch = restored.get("epoch", 0) + 1
+        best_map = restored.get("best_map", -1.0)
+        del restored
+        logger.info(f"从 {resume} 恢复, epoch={start_epoch}")
+
+    def record_update(opt, args, kwargs):
+        # GradScaler skips optimizer.step on overflow, so this hook will not fire.
+        nonlocal global_iter, updates
+        global_iter += 1
+        updates += 1
+        if global_iter < warmup_iters:
+            scale = (global_iter + 1) / max(warmup_iters, 1)
+            for group, base_lr in zip(opt.param_groups, initial_lrs):
+                group["lr"] = base_lr * scale
+
+    optimizer.register_step_post_hook(record_update)
+    grad_clip = float(cfg.train.get("grad_clip", 10.0))
+    accum = max(int(cfg.train.get("accumulate", 1)), 1)
+    epochs = int(cfg.train.epochs)
+    eval_every = int(cfg.train.get("eval_every", 1))
+    max_iters = cfg.train.get("max_iters_per_epoch")
+    csv = CsvLogger(os.path.join(out_dir, "metrics.csv"))
+    loss_keys = ("loss_classifier", "loss_box_reg", "loss_rpn_box_reg", "loss_objectness",
+                 "loss_route", "loss_probe", "loss_context")
+    trainval = cfg.data.get("train_split") == "trainval"
+    if trainval:
+        logger.info("trainval includes validation images. Using last_model.pth without validation selection.")
+    heads = getattr(model, "roi_heads", None)
+    has_aux = hasattr(heads, "update_step")
+    num_batches = min(len(loaders["train"]), int(max_iters)) if max_iters else len(loaders["train"])
+
+    for epoch in range(start_epoch, epochs):
+        model.train()
+        timer = Timer()
+        totals = torch.zeros(1 + len(loss_keys), device=device)
+        seen = 0
+        for step, (images, targets) in enumerate(loaders["train"]):
+            if max_iters and step >= int(max_iters):
+                break
+            images = [img.to(device, non_blocking=True) for img in images]
+            targets = [{k: (v.to(device) if torch.is_tensor(v) else v) for k, v in t.items()}
+                       for t in targets]
+            if has_aux:
+                heads.update_step = updates
+            with torch.autocast(device_type=device.type, enabled=use_amp):
+                loss_dict = model(images, targets)
+                loss = sum(loss_dict.values())
+            divisor = min(accum, num_batches - (step // accum) * accum)
+            scaler.scale(loss / divisor).backward()
+            if (step + 1) % accum == 0 or step + 1 == num_batches:
+                scaler.unscale_(optimizer)
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                zero = loss.new_zeros(())
+                totals += torch.stack([loss] + [loss_dict.get(k, zero) for k in loss_keys])
+            seen += 1
+            del loss_dict, loss
+            if step % int(cfg.train.get("log_interval", 20)) == 0:
+                logger.info(f"epoch {epoch + 1}/{epochs} iter {step}/{len(loaders['train'])} "
+                            f"loss {totals[0].item() / seen:.4f} lr {optimizer.param_groups[0]['lr']:.2e}")
+        if scheduler is not None and epoch >= int(cfg.train.get("warmup_epochs", 0)):
+            scheduler.step()
+
+        avg = (totals / max(seen, 1)).tolist()
+        row = {"epoch": epoch + 1, "lr": optimizer.param_groups[0]["lr"],
+               "train_loss": avg[0], "loss_cls": avg[1], "loss_box": avg[2],
+               "loss_rpn_box": avg[3], "loss_obj": avg[4]}
+        if has_aux:
+            logger.info(f"Weighted epoch averages: route={avg[5]:.6g} probe={avg[6]:.6g} context={avg[7]:.6g}")
+        extra_state = {}
+        if managed(cfg):
+            extra_state = dict(run_id=run_id, scaler=scaler.state_dict(),
+                               optimizer_steps=updates, stage_steps=global_iter, stage_source=stage_source,
+                               scheduler=scheduler.state_dict() if scheduler is not None else None)
+        # Once val is used for training it cannot select a checkpoint.
+        do_eval = not trainval and ((epoch + 1) % eval_every == 0 or epoch + 1 == epochs)
+        if do_eval:
+            metrics = evaluate(model, loaders["val"], datasets["val"], device,
+                               os.path.join(_ann_dir(cfg), "instances_val.json"), use_amp)
+            row.update({k: metrics[k] for k in ("mAP", "AP50", "AP75", "F1")})
+            logger.info(f"[val] epoch {epoch + 1}: mAP={metrics['mAP']:.4f} "
+                        f"AP50={metrics['AP50']:.4f} AP75={metrics['AP75']:.4f} F1={metrics['F1']:.4f}")
+            if managed(cfg):
+                extra_state["rng"] = _rng_state(device)
+            if metrics["mAP"] > best_map:
+                best_map = metrics["mAP"]
+                save_checkpoint({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                                 "epoch": epoch, "best_map": best_map, "config": dict(cfg),
+                                 "classes": train_ds.classes, **extra_state},
+                                os.path.join(out_dir, "best_model.pth"))
+                logger.info(f"保存最优模型 (mAP={best_map:.4f})")
+        elif managed(cfg):
+            extra_state["rng"] = _rng_state(device)
+        row["time"] = timer.elapsed()
+        csv.log(row)
+        save_checkpoint({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                         "epoch": epoch, "best_map": best_map, "config": dict(cfg),
+                         "classes": train_ds.classes, **extra_state},
+                        os.path.join(out_dir, "last_model.pth"))
+
+    ckpt_path = os.path.join(out_dir, "best_model.pth")
+    if trainval or not os.path.exists(ckpt_path):
+        if not trainval and managed(cfg):
+            logger.warning("No local best checkpoint available. Falling back to last_model.pth.")
+        ckpt_path = os.path.join(out_dir, "last_model.pth")
+    test_metrics = {}
+    if cfg.train.get("eval_test", True):
+        ckpt = load_checkpoint(ckpt_path, map_location="cpu")
+        checkpoint_model(cfg, ckpt)
+        if managed(cfg) and ckpt.get("run_id") != run_id:
+            raise ValueError("Selected checkpoint belongs to a different run")
+        model.load_state_dict(ckpt["model"])
+        del ckpt
+        test_metrics = evaluate(model, loaders["test"], datasets["test"], device,
+                                os.path.join(_ann_dir(cfg), "instances_test.json"), use_amp)
+        logger.info(f"[test] mAP={test_metrics['mAP']:.4f} AP50={test_metrics['AP50']:.4f} "
+                    f"AP75={test_metrics['AP75']:.4f} F1={test_metrics['F1']:.4f}")
+        with open(os.path.join(out_dir, "test_metrics.json"), "w", encoding="utf-8") as fp:
+            json.dump(test_metrics, fp, ensure_ascii=False, indent=2)
+    summary = {"best_val_mAP": None if trainval else best_map, "test": test_metrics, "checkpoint": ckpt_path}
+    if managed(cfg):
+        summary["stage_source"] = stage_source
+        summary["checkpoint_selection"] = ("last_trainval" if trainval else
+                                           "best_val_mAP50_95" if os.path.basename(ckpt_path) == "best_model.pth"
+                                           else "last_fallback")
+        summary["test_uses_tta"] = False
+    with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as fp:
+        json.dump(summary, fp, ensure_ascii=False, indent=2)
+    return summary

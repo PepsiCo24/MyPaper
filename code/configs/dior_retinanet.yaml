@@ -1,0 +1,13 @@
+# 基线: RetinaNet (ResNet-50 + FPN)
+_base_: base.yaml
+data: {dataset: DIOR}
+model:
+  name: retinanet
+  backbone: resnet50
+  attention: none
+  asff: false
+  context: false
+  anchor_sizes: [16, 32, 64, 128, 256]
+train:
+  output_dir: results/DIOR/retinanet
+  batch_size: 8

@@ -1,0 +1,7 @@
+base: hrrsd_ours.yaml
+variants:
+  - {name: full, overrides: {}}
+  - {name: no_attention, overrides: {model.attention: none}}
+  - {name: no_asff, overrides: {model.asff: false}}
+  - {name: no_context, overrides: {model.context: false}}
+  - {name: resnet18_light, overrides: {model.backbone: resnet18}}

@@ -1,0 +1,12 @@
+# 本文方法-单阶段版本: RetinaNet + CBAM + ASFF + 上下文
+_base_: base.yaml
+data: {dataset: DIOR}
+model:
+  name: ours_retinanet
+  backbone: resnet50
+  attention: cbam
+  asff: true
+  context: true
+  anchor_sizes: [16, 32, 64, 128, 256]
+train:
+  output_dir: results/DIOR/ours_onestage

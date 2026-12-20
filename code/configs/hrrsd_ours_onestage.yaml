@@ -1,0 +1,4 @@
+_base_: base.yaml
+data: {dataset: HRRSD}
+model: {name: ours_retinanet, attention: cbam, asff: true, context: true, anchor_sizes: [16, 32, 64, 128, 256]}
+train: {output_dir: results/HRRSD/ours_onestage}

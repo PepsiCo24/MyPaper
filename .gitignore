@@ -1,0 +1,30 @@
+# Local datasets, model artifacts and experiment outputs
+/datasets/
+/result/
+/figures/
+**/results/
+**/runs/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.zip
+
+# Environment and local files
+.DS_Store
+.cache/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+~$*
+
+# Local drafts, earlier versions and reference material
+/paper_draft/
+/参考paper/
+/tools/
+/paper_summary.docx
+/RSDet最终实验方案_冻结版.docx
+/RSDet_v2_完整实验方案.docx
+/MIGRATION.md

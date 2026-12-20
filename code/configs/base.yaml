@@ -1,0 +1,57 @@
+# 通用基础配置 (所有实验继承此文件)
+seed: 42
+
+data:
+  dataset: DIOR
+  annotations_dir: ../datasets/{dataset}/coco
+  train_size: [640, 640]
+  test_size: [640, 640]
+  num_workers: 4
+  skip_empty: true
+  augment:
+    hflip: 0.5
+    random_scale: true
+    scale_range: [0.8, 1.25]
+    scale_prob: 0.5
+    color_jitter: 0.2
+    color_prob: 0.5
+    blur_prob: 0.05
+
+model:
+  name: ours_fasterrcnn
+  backbone: resnet50
+  backbone_pretrained: true
+  pretrained: imagenet
+  attention: cbam
+  attention_reduction: 16
+  asff: true
+  context: true
+  context_dilations: [1, 2, 3]
+  out_channels: 256
+  anchor_sizes: [32, 64, 128, 256, 512]
+  size: 640
+
+train:
+  epochs: 100
+  batch_size: 8
+  eval_batch_size: 8
+  lr: 0.005
+  backbone_lr_scale: 0.1
+  optimizer: sgd
+  momentum: 0.9
+  weight_decay: 0.0005
+  scheduler: cosine
+  warmup_epochs: 2
+  min_lr: 0.00001
+  grad_clip: 10.0
+  amp: true
+  eval_every: 2
+  eval_test: true
+  log_interval: 20
+  accumulate: 1
+  device: auto
+  output_dir: results/DIOR/exp
+  resume: null
+
+eval:
+  weights: null

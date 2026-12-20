@@ -1,0 +1,27 @@
+# HRRSD 冒烟测试: 少量样本 + 320 输入 + 1 epoch
+_base_: base.yaml
+data:
+  dataset: HRRSD
+  train_size: [320, 320]
+  test_size: [320, 320]
+  num_workers: 0
+  max_train_samples: 200
+  max_val_samples: 100
+  max_test_samples: 100
+  augment: {random_scale: false, color_jitter: 0.0, blur_prob: 0.0}
+model:
+  name: ours_fasterrcnn
+  backbone: resnet18
+  size: 320
+  anchor_sizes: [32, 64, 128, 256, 512]
+train:
+  epochs: 1
+  batch_size: 2
+  eval_batch_size: 4
+  lr: 0.002
+  warmup_epochs: 0
+  eval_every: 1
+  log_interval: 20
+  amp: false
+  device: cpu
+  output_dir: results/smoke_hrrsd

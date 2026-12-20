@@ -1,0 +1,4 @@
+_base_: base.yaml
+data: {dataset: HRRSD}
+model: {name: fasterrcnn, attention: none, asff: false, context: false}
+train: {output_dir: results/HRRSD/fasterrcnn}

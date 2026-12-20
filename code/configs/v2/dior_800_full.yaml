@@ -1,0 +1,6 @@
+_base_: dior_640_full.yaml
+data: {train_size: [800, 800], test_size: [800, 800]}
+model: {size: 800}
+# The unverified BASE_CONFIG.md draft lists lr=0.001 and warmup_epochs=1.
+# Keep inherited values until the original 800ft run config is available.
+train: {stage: dior_800, epochs: 40}

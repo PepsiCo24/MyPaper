@@ -1,0 +1,10 @@
+# DIOR 消融实验清单
+base: dior_ours.yaml
+variants:
+  - {name: full, overrides: {}}
+  - {name: no_attention, overrides: {model.attention: none}}
+  - {name: se_attention, overrides: {model.attention: se}}
+  - {name: no_asff, overrides: {model.asff: false}}
+  - {name: no_context, overrides: {model.context: false}}
+  - {name: resnet18_light, overrides: {model.backbone: resnet18}}
+  - {name: onestage, overrides: {model.name: ours_retinanet, model.anchor_sizes: [16, 32, 64, 128, 256]}}

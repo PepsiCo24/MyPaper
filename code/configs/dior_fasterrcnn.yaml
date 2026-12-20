@@ -1,0 +1,11 @@
+# 基线: Faster R-CNN (ResNet-50 + FPN, 无注意力/ASFF/上下文)
+_base_: base.yaml
+data: {dataset: DIOR}
+model:
+  name: fasterrcnn
+  backbone: resnet50
+  attention: none
+  asff: false
+  context: false
+train:
+  output_dir: results/DIOR/fasterrcnn
