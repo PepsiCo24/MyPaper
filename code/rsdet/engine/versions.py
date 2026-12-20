@@ -57,8 +57,28 @@ def checkpoint_model(cfg, ckpt, *, transfer=False):
     return dict(cfg.model)
 
 
+def _check_single_gpu(t, d):
+    if t.get("hardware_profile") is None:
+        return
+    if (t.hardware_profile != "rtx4090" or not t.get("study21")
+            or not t.get("frozen_protocol")):
+        raise ValueError("Unsupported hardware profile or missing v2.1 study protocol")
+    micro, accum = t.get("batch_size"), t.get("accumulate")
+    if (type(micro) is not int or type(accum) is not int
+            or min(micro, accum) < 1 or micro * accum != 8):
+        raise ValueError("Single-GPU study requires batch_size * accumulate == 8")
+    if t.get("amp") is not True or type(t.get("tf32")) is not bool:
+        raise ValueError("RTX 4090 requires AMP and an explicit TF32 setting")
+    for key, value, minimum in (("eval_batch_size", t.get("eval_batch_size"), 1),
+                                 ("num_workers", d.get("num_workers"), 0),
+                                 ("prefetch_factor", d.get("prefetch_factor", 2), 1)):
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"Invalid RTX 4090 option: {key}")
+
+
 def check_protocol(cfg):
     t, m, d = cfg.train, cfg.model, cfg.data
+    _check_single_gpu(t, d)
     if t.get("migrate_legacy") and (t.get("resume") or t.get("stage_weights")
                                     or t.get("frozen_protocol") or m.get("version") != "v2"):
         raise ValueError("Legacy migration is only for a new, non-protocol v2 run")
@@ -122,6 +142,15 @@ def initialize(cfg, model, classes):
         model.load_state_dict({**weights, **{k: current[k] for k in added}}, strict=True)
         return None, None, 0
     checkpoint_model(cfg, state, transfer=transfer)
+    if resume or transfer:
+        previous = state["config"]["train"] if managed(cfg) else {}
+        if previous.get("hardware_profile") or t.get("hardware_profile"):
+            if any(previous.get(k) != t.get(k) for k in ("hardware_profile", "tf32", "amp")):
+                raise ValueError("Do not mix hardware/precision protocols across training runs")
+            if resume and (state["config"]["model"].get("roi_chunk") != cfg.model.roi_chunk
+                           or state["config"]["data"].get("num_workers") != cfg.data.num_workers
+                           or previous.get("eval_batch_size") != t.eval_batch_size):
+                raise ValueError("Resume requires matching worker count, eval batch and RoI chunk")
     if transfer and state["epoch"] != 99:
         raise ValueError("DIOR 800 requires the same variant's completed 100-epoch checkpoint")
     if resume and managed(cfg):

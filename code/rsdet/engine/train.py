@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import os
 import random
 from typing import Dict
@@ -70,14 +71,20 @@ def build_loaders(cfg: Config, logger) -> Dict[str, DataLoader]:
     )
     num_workers = int(cfg.data.get("num_workers", 0))
     batch = int(cfg.train.get("batch_size", 4))
+    tuned = cfg.train.get("hardware_profile") == "rtx4090"
+    io = {}
+    if tuned:
+        io["pin_memory"] = True
+        if num_workers > 0:
+            io["prefetch_factor"] = int(cfg.data.get("prefetch_factor", 2))
     loaders = {
         "train": DataLoader(train_ds, batch_size=batch, shuffle=True, num_workers=num_workers,
                             collate_fn=collate_fn, drop_last=False,
-                            pin_memory=torch.cuda.is_available()),
+                            **(io if tuned else {"pin_memory": torch.cuda.is_available()})),
         "val": DataLoader(val_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
-                          shuffle=False, num_workers=num_workers, collate_fn=collate_fn),
+                          shuffle=False, num_workers=num_workers, collate_fn=collate_fn, **io),
         "test": DataLoader(test_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
-                           shuffle=False, num_workers=num_workers, collate_fn=collate_fn),
+                           shuffle=False, num_workers=num_workers, collate_fn=collate_fn, **io),
     }
     logger.info(f"数据集: train={len(train_ds)} val={len(val_ds)} test={len(test_ds)} "
                 f"classes={train_ds.num_classes}")
@@ -90,7 +97,7 @@ def evaluate(model, loader, dataset, device, ann_file: str, amp: bool = False) -
     label_to_cat = {v: k for k, v in dataset.cat_id_to_label.items()}
     evaluator = DetectionEvaluator(ann_file, label_to_cat)
     for images, targets in loader:
-        images = [img.to(device) for img in images]
+        images = [img.to(device, non_blocking=loader.pin_memory) for img in images]
         with torch.autocast(device_type=device.type, enabled=amp):
             outputs = model(images)
         evaluator.update(outputs, targets)
@@ -136,10 +143,40 @@ def _restore_rng(state, device):
         torch.cuda.set_rng_state(state["cuda"], device)
 
 
+@contextmanager
+def _training_precision(t):
+    """Scope TF32 to this study, including validation, never to other runs."""
+    if t.get("hardware_profile") != "rtx4090":
+        yield
+        return
+    if not torch.cuda.is_available() or _device(t.get("device", "auto")).type != "cuda":
+        raise RuntimeError("Select a single CUDA device for the RTX 4090 profile")
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        raise ValueError("The RTX 4090 study expects one process and one GPU")
+    mm, conv = torch.backends.cuda.matmul, torch.backends.cudnn
+    previous = mm.allow_tf32, conv.allow_tf32
+    try:
+        mm.allow_tf32 = t.tf32
+        conv.allow_tf32 = t.tf32
+        yield
+    finally:
+        mm.allow_tf32, conv.allow_tf32 = previous
+
+
 def train(cfg: Config) -> Dict:
     cfg = configure_run(cfg)
     check_protocol(cfg)
+    with _training_precision(cfg.train):
+        return _train(cfg)
+
+
+def _train(cfg: Config) -> Dict:
+    tuned = cfg.train.get("hardware_profile") == "rtx4090"
     out_dir = cfg.train.output_dir
+    if tuned and not cfg.train.get("resume") and any(
+            os.path.isfile(os.path.join(out_dir, f))
+            for f in ("last_model.pth", "best_map50.pth", "metrics.csv")):
+        raise FileExistsError(f"Preserve previous study: use --resume or a new --output-dir: {out_dir}")
     os.makedirs(out_dir, exist_ok=True)
     logger = setup_logger(os.path.join(out_dir, "train.log"))
     set_seed(int(cfg.get("seed", 42)))
@@ -170,9 +207,20 @@ def train(cfg: Config) -> Dict:
     else:
         optimizer = torch.optim.SGD(_param_groups(model, lr, float(cfg.train.get("backbone_lr_scale", 0.1))),
                                     momentum=float(cfg.train.get("momentum", 0.9)),
-                                    weight_decay=float(cfg.train.get("weight_decay", 5e-4)), nesterov=True)
-    scheduler = _build_scheduler(optimizer, cfg, len(loaders["train"]))
-    warmup_iters = int(cfg.train.get("warmup_epochs", 0)) * len(loaders["train"])
+                                    weight_decay=float(cfg.train.get("weight_decay", 5e-4)), nesterov=True,
+                                    **({"foreach": False} if tuned else {}))
+    accum = max(int(cfg.train.get("accumulate", 1)), 1)
+    max_iters = cfg.train.get("max_iters_per_epoch")
+    num_batches = min(len(loaders["train"]), int(max_iters)) if max_iters else len(loaders["train"])
+    updates_per_epoch = (num_batches + accum - 1) // accum
+    schedule_steps = updates_per_epoch if tuned else len(loaders["train"])
+    scheduler = _build_scheduler(optimizer, cfg, schedule_steps)
+    warmup_iters = int(cfg.train.get("warmup_epochs", 0)) * schedule_steps
+    if tuned:
+        logger.info(f"GPU={torch.cuda.get_device_name(device)} micro={cfg.train.batch_size} "
+                    f"accumulate={accum} effective={cfg.train.batch_size * accum} "
+                    f"updates/epoch={updates_per_epoch} warmup_updates={warmup_iters} "
+                    f"tf32={cfg.train.tf32} roi_chunk={cfg.model.roi_chunk}")
     initial_lrs = [group["lr"] for group in optimizer.param_groups]
     selection = "AP50" if cfg.train.get("study21") else "mAP"
     best_file = "best_map50.pth" if selection == "AP50" else "best_model.pth"
@@ -222,24 +270,27 @@ def train(cfg: Config) -> Dict:
             group["lr"] = base_lr / warmup_iters
     optimizer.register_step_post_hook(record_update)
     grad_clip = float(cfg.train.get("grad_clip", 10.0))
-    accum = max(int(cfg.train.get("accumulate", 1)), 1)
     epochs = int(cfg.train.epochs)
     eval_every = int(cfg.train.get("eval_every", 1))
-    max_iters = cfg.train.get("max_iters_per_epoch")
     csv = CsvLogger(os.path.join(out_dir, "metrics.csv"))
     loss_keys = ("loss_classifier", "loss_box_reg", "loss_rpn_box_reg", "loss_objectness",
                  "loss_route", "loss_probe", "loss_context")
     if cfg.model.get("version") == "v2_1":
         loss_keys += ("loss_v21_cls", "loss_v21_reg", "loss_v21_occ")
+    if tuned:
+        csv.fieldnames.extend(["updates", "skipped_updates", "peak_train_allocated_mib",
+                               "peak_train_reserved_mib", *loss_keys[4:]])
     trainval = cfg.data.get("train_split") == "trainval"
     if trainval:
         logger.info("trainval includes validation images. Using last_model.pth without validation selection.")
     heads = getattr(model, "roi_heads", None)
     has_aux = hasattr(heads, "update_step")
-    num_batches = min(len(loaders["train"]), int(max_iters)) if max_iters else len(loaders["train"])
-
     for epoch in range(start_epoch, epochs):
         model.train()
+        if tuned:
+            torch.cuda.reset_peak_memory_stats(device)
+            epoch_start_updates = updates
+            optimizer.zero_grad(set_to_none=True)
         timer = Timer()
         totals = torch.zeros(1 + len(loss_keys), device=device)
         seen = 0
@@ -254,8 +305,16 @@ def train(cfg: Config) -> Dict:
             with torch.autocast(device_type=device.type, enabled=use_amp):
                 loss_dict = model(images, targets)
                 loss = sum(loss_dict.values())
-            divisor = min(accum, num_batches - (step // accum) * accum)
-            scaler.scale(loss / divisor).backward()
+            if tuned:
+                # No drop_last: weight each mean by its share of actual window images.
+                first = (step // accum) * accum * cfg.train.batch_size
+                window = min(cfg.train.batch_size * accum, len(train_ds) - first)
+                backward_loss = loss * (len(images) / window)
+            else:
+                divisor = min(accum, num_batches - (step // accum) * accum)
+                backward_loss = loss / divisor
+            scaler.scale(backward_loss).backward()
+            del backward_loss
             if (step + 1) % accum == 0 or step + 1 == num_batches:
                 scaler.unscale_(optimizer)
                 if grad_clip > 0:
@@ -263,24 +322,36 @@ def train(cfg: Config) -> Dict:
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+            weight = len(images) if tuned else 1
             with torch.no_grad():
                 zero = loss.new_zeros(())
-                totals += torch.stack([loss] + [loss_dict.get(k, zero) for k in loss_keys])
-            seen += 1
-            del loss_dict, loss
+                totals.add_(torch.stack([loss] + [loss_dict.get(k, zero) for k in loss_keys]),
+                            alpha=weight)
+            seen += weight
+            del loss_dict, loss, images, targets
             if step % int(cfg.train.get("log_interval", 20)) == 0:
                 logger.info(f"epoch {epoch + 1}/{epochs} iter {step}/{len(loaders['train'])} "
                             f"loss {totals[0].item() / seen:.4f} lr {optimizer.param_groups[0]['lr']:.2e}")
-        if scheduler is not None and epoch >= int(cfg.train.get("warmup_epochs", 0)):
+        if (scheduler is not None and epoch >= int(cfg.train.get("warmup_epochs", 0))
+                and (not tuned or (global_iter >= warmup_iters and updates > epoch_start_updates))):
             scheduler.step()
 
         avg = (totals / max(seen, 1)).tolist()
         row = {"epoch": epoch + 1, "lr": optimizer.param_groups[0]["lr"],
                "train_loss": avg[0], "loss_cls": avg[1], "loss_box": avg[2],
                "loss_rpn_box": avg[3], "loss_obj": avg[4]}
+        if tuned:
+            row.update(zip(loss_keys[4:], avg[5:]))
+            done = updates - epoch_start_updates
+            row.update(updates=done, skipped_updates=updates_per_epoch-done,
+                       peak_train_allocated_mib=round(torch.cuda.max_memory_allocated(device)/2**20, 1),
+                       peak_train_reserved_mib=round(torch.cuda.max_memory_reserved(device)/2**20, 1))
+            logger.info(f"Optimizer updates {done}/{updates_per_epoch}, "
+                        f"peak allocated {row['peak_train_allocated_mib']} MiB, "
+                        f"reserved {row['peak_train_reserved_mib']} MiB")
         if has_aux:
             logger.info(f"Weighted epoch averages: route={avg[5]:.6g} probe={avg[6]:.6g} context={avg[7]:.6g}")
-        if cfg.model.get("version") == "v2_1":
+        if not tuned and cfg.model.get("version") == "v2_1":
             row.update(zip(loss_keys[7:], avg[8:]))
         extra_state = {}
         if managed(cfg):

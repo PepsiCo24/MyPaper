@@ -1,3 +1,17 @@
 _base_: ../v2/dior_640_full.yaml
-model: {version: v2_1}
-train: {study21: true, selection_metric: AP50, eval_test: false, lr: 0.005, warmup_epochs: 2}
+# Shared by all six variants of this stage, including v2_control.
+data: {num_workers: 4, prefetch_factor: 2}
+model: {version: v2_1, roi_chunk: 128}
+train:
+  study21: true
+  selection_metric: AP50
+  eval_test: false
+  lr: 0.005
+  warmup_epochs: 2
+  hardware_profile: rtx4090
+  device: cuda
+  batch_size: 8
+  accumulate: 1
+  eval_batch_size: 4
+  amp: true
+  tf32: true
