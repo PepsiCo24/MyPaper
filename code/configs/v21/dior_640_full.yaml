@@ -1,0 +1,3 @@
+_base_: ../v2/dior_640_full.yaml
+model: {version: v2_1}
+train: {study21: true, selection_metric: AP50, eval_test: false, lr: 0.005, warmup_epochs: 2}

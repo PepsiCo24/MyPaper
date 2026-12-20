@@ -1,0 +1,2 @@
+_base_: hrrsd_640_full.yaml
+model: {scene: false}

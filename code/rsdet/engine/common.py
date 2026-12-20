@@ -38,6 +38,8 @@ def load_trained(cfg: Config, weights: str = None) -> Tuple[torch.nn.Module, Dic
     """根据配置/权重加载模型与类别信息。"""
     device = device_of(cfg)
     filename = "last_model.pth" if cfg.data.get("train_split") == "trainval" else "best_model.pth"
+    if cfg.train.get("study21") and cfg.data.get("train_split") != "trainval":
+        filename = "best_map50.pth"
     weights = weights or cfg.eval.get("weights") or os.path.join(cfg.train.output_dir, filename)
     ckpt = load_checkpoint(weights, map_location="cpu")
     classes = ckpt.get("classes")

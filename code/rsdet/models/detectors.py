@@ -117,7 +117,7 @@ def build_model(cfg: Dict, num_classes: int) -> nn.Module:
     if name in ("ours", "ours_fasterrcnn", "ours_two_stage", "proposed"):
         backbone = build_backbone({**cfg, "backbone_pretrained": use_pretrained})
         model = _two_stage(backbone, num_classes, min_size, max_size, anchors, ratios)
-        if cfg.get("version") == "v2" and (cfg.ugsf or cfg.cir):
+        if cfg.get("version") in ("v2", "v2_1") and (cfg.ugsf or cfg.cir):
             from .roi_v2 import V2RoIHeads
             model.roi_heads = V2RoIHeads(model.roi_heads, backbone.out_channels, cfg)
         return model

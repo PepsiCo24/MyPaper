@@ -6,7 +6,7 @@ from ..utils.misc import load_checkpoint
 
 
 def managed(cfg):
-    return cfg.model.get("version") == "v2" or cfg.train.get("frozen_protocol", False)
+    return cfg.model.get("version") in ("v2", "v2_1") or cfg.train.get("frozen_protocol", False)
 
 
 def _architecture(m):
@@ -29,6 +29,12 @@ def checkpoint_model(cfg, ckpt, *, transfer=False):
     stage = "dior_640" if transfer else cfg.train.get("stage", "single")
     train = saved.get("train", {})
     data = saved.get("data", {})
+    if cfg.train.get("study21") or train.get("study21"):
+        if not (cfg.train.get("study21") and train.get("study21")):
+            raise ValueError("Do not mix historical runs with the v2.1 study")
+        if not transfer and any(train.get(k) != cfg.train.get(k)
+                                for k in ("lr", "warmup_epochs", "epochs", "selection_metric")):
+            raise ValueError("Study schedule or checkpoint selection changed")
     if train.get("stage", "single") != stage or data.get("dataset") != cfg.data.dataset:
         raise ValueError("Checkpoint dataset or training stage mismatch")
     if bool(train.get("frozen_protocol")) != bool(cfg.train.get("frozen_protocol")):
@@ -67,6 +73,12 @@ def check_protocol(cfg):
         "dior_640": ("DIOR", "resnet50", "train", 18770, 640, 100),
         "dior_800": ("DIOR", "resnet50", "train", 18770, 800, 40),
     }
+    if t.get("study21"):
+        ft = t.stage == "dior_800"
+        if (t.get("selection_metric") != "AP50" or t.get("eval_test", True)
+                or t.lr != (.001 if ft else .005) or t.warmup_epochs != (1 if ft else 2)
+                or cfg.seed != 42):
+            raise ValueError("Study needs fixed AP50 protocol, no automatic test, seed 42 and fixed LR")
     size = m.size
     ratios = (0.25, 0.5, 1.0, 2.0, 4.0) if d.dataset == "DIOR" else (0.5, 1.0, 2.0)
     if tuple(m.get("aspect_ratios", (0.5, 1.0, 2.0))) != ratios:
@@ -90,6 +102,8 @@ def initialize(cfg, model, classes):
                                                      "dior_640", "last_model.pth")
     if not path:
         return None, None, 0
+    if transfer and t.get("study21") and os.path.basename(path) != "last_model.pth":
+        raise ValueError("Study transfer requires the final stage-one last_model.pth")
     state = load_checkpoint(path, map_location="cpu")
     if managed(cfg) and state.get("classes") != classes:
         raise ValueError("Checkpoint class order mismatch")

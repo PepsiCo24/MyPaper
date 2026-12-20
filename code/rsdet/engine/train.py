@@ -174,6 +174,8 @@ def train(cfg: Config) -> Dict:
     scheduler = _build_scheduler(optimizer, cfg, len(loaders["train"]))
     warmup_iters = int(cfg.train.get("warmup_epochs", 0)) * len(loaders["train"])
     initial_lrs = [group["lr"] for group in optimizer.param_groups]
+    selection = "AP50" if cfg.train.get("study21") else "mAP"
+    best_file = "best_map50.pth" if selection == "AP50" else "best_model.pth"
     start_epoch, best_map = 0, -1.0
     use_amp = bool(cfg.train.get("amp", False)) and device.type == "cuda"
     scaled = use_amp and managed(cfg)
@@ -214,6 +216,10 @@ def train(cfg: Config) -> Dict:
             for group, base_lr in zip(opt.param_groups, initial_lrs):
                 group["lr"] = base_lr * scale
 
+    if cfg.train.get("study21") and not global_iter and warmup_iters:
+        # Only the new controlled study adjusts the first update as well.
+        for group, base_lr in zip(optimizer.param_groups, initial_lrs):
+            group["lr"] = base_lr / warmup_iters
     optimizer.register_step_post_hook(record_update)
     grad_clip = float(cfg.train.get("grad_clip", 10.0))
     accum = max(int(cfg.train.get("accumulate", 1)), 1)
@@ -223,6 +229,8 @@ def train(cfg: Config) -> Dict:
     csv = CsvLogger(os.path.join(out_dir, "metrics.csv"))
     loss_keys = ("loss_classifier", "loss_box_reg", "loss_rpn_box_reg", "loss_objectness",
                  "loss_route", "loss_probe", "loss_context")
+    if cfg.model.get("version") == "v2_1":
+        loss_keys += ("loss_v21_cls", "loss_v21_reg", "loss_v21_occ")
     trainval = cfg.data.get("train_split") == "trainval"
     if trainval:
         logger.info("trainval includes validation images. Using last_model.pth without validation selection.")
@@ -272,6 +280,8 @@ def train(cfg: Config) -> Dict:
                "loss_rpn_box": avg[3], "loss_obj": avg[4]}
         if has_aux:
             logger.info(f"Weighted epoch averages: route={avg[5]:.6g} probe={avg[6]:.6g} context={avg[7]:.6g}")
+        if cfg.model.get("version") == "v2_1":
+            row.update(zip(loss_keys[7:], avg[8:]))
         extra_state = {}
         if managed(cfg):
             extra_state = dict(run_id=run_id, scaler=scaler.state_dict(),
@@ -287,13 +297,13 @@ def train(cfg: Config) -> Dict:
                         f"AP50={metrics['AP50']:.4f} AP75={metrics['AP75']:.4f} F1={metrics['F1']:.4f}")
             if managed(cfg):
                 extra_state["rng"] = _rng_state(device)
-            if metrics["mAP"] > best_map:
-                best_map = metrics["mAP"]
+            if metrics[selection] > best_map:
+                best_map = metrics[selection]
                 save_checkpoint({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
                                  "epoch": epoch, "best_map": best_map, "config": dict(cfg),
                                  "classes": train_ds.classes, **extra_state},
-                                os.path.join(out_dir, "best_model.pth"))
-                logger.info(f"保存最优模型 (mAP={best_map:.4f})")
+                                os.path.join(out_dir, best_file))
+                logger.info(f"保存最优模型 ({selection}={best_map:.4f})")
         elif managed(cfg):
             extra_state["rng"] = _rng_state(device)
         row["time"] = timer.elapsed()
@@ -303,7 +313,9 @@ def train(cfg: Config) -> Dict:
                          "classes": train_ds.classes, **extra_state},
                         os.path.join(out_dir, "last_model.pth"))
 
-    ckpt_path = os.path.join(out_dir, "best_model.pth")
+    ckpt_path = os.path.join(out_dir, best_file)
+    if cfg.train.get("study21") and not trainval and not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Missing validation AP50 winner: {ckpt_path}")
     if trainval or not os.path.exists(ckpt_path):
         if not trainval and managed(cfg):
             logger.warning("No local best checkpoint available. Falling back to last_model.pth.")
@@ -323,9 +335,12 @@ def train(cfg: Config) -> Dict:
         with open(os.path.join(out_dir, "test_metrics.json"), "w", encoding="utf-8") as fp:
             json.dump(test_metrics, fp, ensure_ascii=False, indent=2)
     summary = {"best_val_mAP": None if trainval else best_map, "test": test_metrics, "checkpoint": ckpt_path}
+    if selection == "AP50":
+        summary["best_val_AP50"] = summary.pop("best_val_mAP")
     if managed(cfg):
         summary["stage_source"] = stage_source
         summary["checkpoint_selection"] = ("last_trainval" if trainval else
+                                           "best_val_AP50" if selection == "AP50" else
                                            "best_val_mAP50_95" if os.path.basename(ckpt_path) == "best_model.pth"
                                            else "last_fallback")
         summary["test_uses_tta"] = False

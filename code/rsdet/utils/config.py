@@ -94,7 +94,7 @@ def resolve_model(model):
         if m.get("ugsf") or m.get("cir"):
             raise ValueError("UGSF/CIR require model.version=v2")
         return m
-    if version != "v2" or m.get("name", "ours_fasterrcnn").lower() not in (
+    if version not in ("v2", "v2_1") or m.get("name", "ours_fasterrcnn").lower() not in (
             "ours", "ours_fasterrcnn", "ours_two_stage", "proposed"):
         raise ValueError("Unknown version or unsupported RSDet v2 detector")
     m.setdefault("attention", "cbam")
@@ -114,6 +114,18 @@ def resolve_model(model):
         if value < 0 or (not value and key in ("gain_interval", "roi_chunk",
                                                "route_temperature", "context_temperature")):
             raise ValueError(f"Invalid model.{key}")
+    if version == "v2_1":
+        if not (m.cir or m.ugsf):
+            raise ValueError("v2_1 needs a residual action; select v2 for both disabled")
+        if not isinstance(m.setdefault("scene", True), bool):
+            raise ValueError("scene must be a bool")
+        at = m.setdefault("action_start", 1500)
+        if type(at) is not int or at <= m.aux_warmup_steps:
+            raise ValueError("action_start must follow auxiliary warmup")
+        for key in ("action_margin_cls", "action_margin_reg"):
+            v = m.setdefault(key, .01)
+            if type(v) not in (int,float) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"Invalid model.{key}")
     if m.cir and m.context_loss_weight and not m.probe_loss_weight:
         raise ValueError("CIR reliability supervision requires a supervised probe")
     return m
@@ -128,10 +140,13 @@ def merge_options(base, overrides):
     explicit = layer.get("model", {})
     if not isinstance(explicit, dict) or not isinstance(out.get("model"), dict):
         return out
-    if explicit.get("version") == "legacy" and base.get("model", {}).get("version") == "v2":
+    if explicit.get("version") == "legacy" and base.get("model", {}).get("version") in ("v2", "v2_1"):
         for key in (*V2_DEFAULTS, "ugsf", "cir"):
             if key not in explicit:
                 out.model.pop(key, None)
+    if explicit.get("version") in ("legacy", "v2") and base.get("model", {}).get("version") == "v2_1":
+        for key in ("scene","action_start","action_margin_cls","action_margin_reg"):
+            out.model.pop(key, None)
     for parent, child in GROUPS:
         if parent in explicit and child not in explicit and not explicit[parent]:
             out.model.pop(child, None)
@@ -172,12 +187,16 @@ def configure_run(cfg):
     """Resolve after CLI/suite overrides, including a replacement output root."""
     cfg.model = resolve_model(cfg.model)
     m = cfg.model
-    if m.get("version") != "v2" and not cfg.train.get("frozen_protocol"):
+    if m.get("version") not in ("v2", "v2_1") and not cfg.train.get("frozen_protocol"):
         return cfg
     flags = [str(m.get("attention", "cbam")), "asff" if m.get("asff", True) else "noasff",
              "context" if m.get("context", True) else "noctx"]
-    if m.get("version") == "v2":
+    if m.get("version") in ("v2", "v2_1"):
         flags.extend(["ugsf" if m.ugsf else "nougsf", "cir" if m.cir else "nocir"])
+    if m.get("version") == "v2_1":
+        flags.append("scene" if m.scene else "noscene")
+    if cfg.train.get("study21"):
+        flags.append("study21")
     stage = cfg.train.get("stage", "single")
     suffix = os.path.join("rsdet_" + m.get("version", "legacy"), cfg.data.dataset,
                           "_".join(flags), stage)

@@ -19,6 +19,14 @@ class V2RoIHeads(RoIHeads):
         width = predictor.cls_score.in_features
         self.ugsf = UGSF(width, cfg) if cfg["ugsf"] else None
         self.cir = CIR(width, channels, predictor.cls_score.out_features, cfg) if cfg["cir"] else None
+        self.upgrade = None
+        if cfg.get("version") == "v2_1":
+            from .rsdet_v21 import RoIUpgrade
+            self.upgrade = RoIUpgrade(channels=channels, dim=width, scene=cfg["scene"],
+                                       start=cfg["aux_warmup_steps"], every=cfg["gain_interval"],
+                                       activate=cfg["action_start"], chunk=cfg["roi_chunk"],
+                                       margin_cls=cfg["action_margin_cls"],
+                                       margin_reg=cfg["action_margin_reg"])
         self.cfg = cfg
         self.update_step = 0  # supplied by the trainer, shared by all accumulation microbatches
 
@@ -40,13 +48,13 @@ class V2RoIHeads(RoIHeads):
             offset += len(lab)
         return torch.cat(selected)[torch.cat(keep)], y, hardness
 
-    def _losses(self, z, route, rings, geom, ids, boxes, features, targets, labels, regression):
+    def _losses(self, z, route, rings, geom, ids, boxes, features, targets, labels, regression, sampled=None):
         cfg = self.cfg
         step = self.update_step - cfg["aux_warmup_steps"]
         gain_step = step >= 0 and step % cfg["gain_interval"] == 0
         losses = {}
         if self.cir is not None or gain_step:
-            idx, y, hardness = self._sample_aux(z, labels)
+            idx, y, hardness = sampled if sampled is not None else self._sample_aux(z, labels)
         if self.ugsf is not None:
             # Empty slices keep every rank connected even on skipped steps.
             kl = route[2][:0].sum()
@@ -77,19 +85,43 @@ class V2RoIHeads(RoIHeads):
         boxes = torch.cat(proposals).float()
         wh = (boxes[:, 2:] - boxes[:, :2]).clamp_min(1e-6).log()
         geom = torch.stack((wh.sum(1), wh[:, 0] - wh[:, 1]), 1)
+        upgraded = self.upgrade is not None
         cls = reg = z
+        if upgraded:
+            cls = reg = torch.zeros_like(z)
+            delta = torch.zeros_like(z)
         route = rings = None
         if self.ugsf is not None:
             rois = torch.cat((ids[:, None].float(), boxes), 1)
             levels = pool.map_levels(proposals)
             cls, reg, route = self.ugsf(z, geom, [features[k] for k in keys],
-                                        rois, levels, pool, self.box_head)
+                                        rois, levels, pool, self.box_head, increments=upgraded)
         if self.cir is not None:
             delta, rings = self.cir(z, geom, features[keys[0]],
                                     proposals, shapes, pool.scales[0])
-            cls = cls + delta
+            if not upgraded:
+                cls = cls + delta
+        sampled = None
+        if upgraded and self.training:
+            sampled = self._sample_aux(z, labels)
         aux = self._losses(z, route, rings, geom, ids, boxes, features, targets, labels,
-                           regression) if self.training else {}
+                           regression, sampled) if self.training else {}
+        if upgraded:
+            info = None
+            if self.training:
+                idx, y, _ = sampled
+                selected = torch.zeros_like(y, dtype=torch.bool)
+                selected[idx] = True
+                info = dict(gt_boxes=[t["boxes"] for t in targets], labels=y,
+                            targets=torch.cat(regression), sampled=selected)
+            off = torch.zeros_like(ids, dtype=torch.bool)
+            scale_ok = route[1][:, 1:].any(1) if route is not None else off
+            ring_ok = rings[3] if rings is not None else off
+            cls, reg, extra = self.upgrade(
+                features[keys[0]], proposals, shapes, z, cls, reg, delta, scale_ok, ring_ok,
+                step=self.update_step, train_info=info, predictor=self.box_predictor,
+                stride=1.0 / pool.scales[0])
+            aux.update(extra)
         return self.box_predictor.cls_score(cls), self.box_predictor.bbox_pred(reg), aux
 
     def forward(self, features, proposals, image_shapes, targets=None):

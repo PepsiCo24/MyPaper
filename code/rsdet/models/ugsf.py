@@ -64,7 +64,7 @@ class UGSF(nn.Module):
         extra = torch.where(valid[..., None], extra.view(len(z), 2, z.size(1)), z[:, None])
         return torch.cat((z[:, None], extra), 1), valid
 
-    def forward(self, z, geom, features, boxes, levels, pool, head):
+    def forward(self, z, geom, features, boxes, levels, pool, head, *, increments=False):
         candidates, valid = self.candidates(z, features, boxes, levels, pool, head)
         mask = torch.cat((valid.new_ones((len(z), 1)), valid), 1)
         with torch.autocast(device_type=z.device.type, enabled=False):
@@ -74,9 +74,12 @@ class UGSF(nn.Module):
             logw = logits.masked_fill(~mask[:, None], -torch.inf).log_softmax(-1)
             delta = logw[:, :, 1:].exp() @ (vectors[:, 1:] - vectors[:, :1])
         active = valid.any(1, keepdim=True)
-        cls = z + torch.where(active, self.cls(delta[:, 0].to(z.dtype)), 0.)
-        reg = z + torch.where(active, self.reg(delta[:, 1].to(z.dtype)), 0.)
-        return cls, reg, (candidates.detach(), mask, logits)
+        ds = torch.where(active, self.cls(delta[:, 0].to(z.dtype)), 0.)
+        dr = torch.where(active, self.reg(delta[:, 1].to(z.dtype)), 0.)
+        state = (candidates.detach(), mask, logits)
+        if increments:
+            return ds, dr, state
+        return z + ds, z + dr, state
 
     @torch.no_grad()
     def _targets(self, candidates, mask, y, offsets, predictor, baseline_ce):
