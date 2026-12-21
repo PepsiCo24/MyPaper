@@ -99,6 +99,9 @@ def main():
     classes = ckpt["classes"]
     num_classes = len(classes) + 1
     mcfg0 = checkpoint_model(cfg, ckpt)
+    if frozen and cfg.train.get("study21") and args.split == "test":
+        if cfg.train.stage == "dior_640" or ckpt["epoch"] + 1 != cfg.train.epochs:
+            raise ValueError("Test requires the completed final stage")
     ratios = infer_aspect_ratios(ckpt["model"], num_classes)
     if ratios and not managed(cfg):
         mcfg0["aspect_ratios"] = ratios
@@ -206,7 +209,8 @@ def main():
     if frozen:
         metrics["protocol_record"] = {
             "stage": cfg.train.stage, "split": args.split, "max_images": args.max_images,
-            "matches_frozen_tta": matches_tta, "weights": args.weights,
+            "seed": cfg.seed, "official_digest": cfg.data.get("official_digest"),
+            "matches_frozen_tta": matches_tta and not args.max_images and args.split=="test", "weights": args.weights,
             "epoch_1based": ckpt["epoch"] + 1, "stage_source": ckpt.get("stage_source"),
             "lr": ckpt["config"]["train"].get("lr"),
             "warmup_epochs": ckpt["config"]["train"].get("warmup_epochs"),

@@ -215,9 +215,25 @@ class ResidualPolicy(nn.Module):
         return ce.masked_fill(~keep, 0.).sum() / keep.sum().clamp_min(1)
 
     @staticmethod
+    def _conditional_loss(scores, costs, rows):
+        """Four directed edges: add scale or ring, holding the other fixed."""
+        def edges(x):
+            a, b, c, d = x.unbind(1)
+            return torch.stack((a, c, a, b), 1), torch.stack((b, d, c, d), 1)
+        left, right = edges(scores.float())
+        before, after = edges(costs.detach().float())
+        ok = (rows[:, None] & torch.isfinite(left) & torch.isfinite(right)
+              & torch.isfinite(before) & torch.isfinite(after))
+        change = right.masked_fill(~ok, 0.) - left.masked_fill(~ok, 0.)
+        gain = before.masked_fill(~ok, 0.) - after.masked_fill(~ok, 0.)
+        weight = gain.abs() / (gain.abs() + .1)
+        loss = F.binary_cross_entropy_with_logits(change, (gain / .1).sigmoid(), reduction="none")
+        return (weight * loss).sum() / ok.sum().clamp_min(1)
+
+    @staticmethod
     def supervision(cl,rg,z,scale_cls,scale_reg,ring_cls,labels,targets,
                     cls_score,bbox_pred,*,margin_cls=.01,margin_reg=.01,
-                    action_logits=None,regret=0.):
+                    action_logits=None,regret=0., conditional=0.):
         """Reuse label-free logits on sampled rows. Only positives supervise boxes."""
         if min(margin_cls,margin_reg)<0 or not 0 <= regret <= 1:
             raise ValueError("invalid action cost settings")
@@ -242,6 +258,8 @@ class ResidualPolicy(nn.Module):
                 box = F.smooth_l1_loss(pred, offsets, beta=1/9, reduction="none").sum(-1)
                 box[:, 1] += margin_reg
         lc = ResidualPolicy._decision_loss(cl, costs, labels>=0, regret)
+        if conditional:
+            lc = lc + conditional * ResidualPolicy._conditional_loss(cl, costs, labels>=0)
         lr = (ResidualPolicy._decision_loss(rg[pos], box, labels[pos]>0, regret)
               if len(pos) else rg[:, 0].sum()*0.)
         return lc, lr

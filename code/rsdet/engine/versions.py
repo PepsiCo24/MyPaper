@@ -23,6 +23,10 @@ def checkpoint_model(cfg, ckpt, *, transfer=False):
     if not managed(cfg):
         return dict(source or cfg.model)
     check_protocol(cfg)
+    if saved.get("data", {}).get("official_digest") != cfg.data.get("official_digest"):
+        raise ValueError("Official annotations differ from the checkpoint")
+    if saved.get("seed") != cfg.get("seed"):
+        raise ValueError("Checkpoint seed differs")
     original = resolve_model(source)
     if _architecture(original) != _architecture(cfg.model):
         raise ValueError("Checkpoint architecture, module switches or auxiliary settings differ")
@@ -91,17 +95,21 @@ def check_protocol(cfg):
         if t.get("stage") in ("dior_640", "dior_800", "hrrsd_640"):
             raise ValueError("Reserved stage requires frozen_protocol")
         return
+    if t.get("study21"):
+        from ..data.official import fingerprint
+        folder = d.annotations_dir.format(dataset=d.dataset)
+        d.official_digest = fingerprint(folder, d.dataset)
     expected = {
         "hrrsd_640": ("HRRSD", "resnet101", "trainval", 10818, 640, 200),
-        "dior_640": ("DIOR", "resnet50", "train", 18770, 640, 100),
-        "dior_800": ("DIOR", "resnet50", "train", 18770, 800, 40),
+        "dior_640": ("DIOR", "resnet50", "trainval", 11725, 640, 100),
+        "dior_800": ("DIOR", "resnet50", "trainval", 11725, 800, 40),
     }
     if t.get("study21"):
         ft = t.stage == "dior_800"
-        if (t.get("selection_metric") != "AP50" or t.get("eval_test", True)
+        if (t.get("checkpoint_policy") != "last" or t.get("selection_metric") != "AP50" or t.get("eval_test", True)
                 or t.lr != (.001 if ft else .005) or t.warmup_epochs != (1 if ft else 2)
-                or cfg.seed != 42):
-            raise ValueError("Study needs fixed AP50 protocol, no automatic test, seed 42 and fixed LR")
+                or cfg.seed not in (42, 43, 44)):
+            raise ValueError("Study needs fixed AP50 protocol, no automatic test, registered seed and fixed LR")
     size = m.size
     ratios = (0.25, 0.5, 1.0, 2.0, 4.0) if d.dataset == "DIOR" else (0.5, 1.0, 2.0)
     if tuple(m.get("aspect_ratios", (0.5, 1.0, 2.0))) != ratios:

@@ -120,6 +120,9 @@ def resolve_model(model):
     if version == "v2_1":
         if type(m.get("action_interaction", False)) is not bool:
             raise ValueError("action_interaction must be a boolean")
+        conditional = m.get("conditional", 0.)
+        if type(conditional) not in (int, float) or not 0 <= conditional <= 1:
+            raise ValueError("conditional must be in [0,1]")
         regret = m.get("action_regret", 0.)
         if type(regret) not in (int, float) or not 0 <= regret <= 1:
             raise ValueError("action_regret must be in [0, 1]")
@@ -150,11 +153,11 @@ def merge_options(base, overrides):
         return out
     if explicit.get("version") == "legacy" and base.get("model", {}).get("version") in ("v2", "v2_1"):
         for key in (*V2_DEFAULTS, "ugsf", "cir", "scale_rank"):
-            if key not in explicit:
+            if key != "roi_chunk" and key not in explicit:
                 out.model.pop(key, None)
     if explicit.get("version") in ("legacy", "v2") and base.get("model", {}).get("version") == "v2_1":
         for key in ("scene","action_start","action_margin_cls","action_margin_reg",
-                    "action_interaction","action_regret"):
+                    "action_interaction","action_regret","conditional"):
             out.model.pop(key, None)
     for parent, child in GROUPS:
         if parent in explicit and child not in explicit and not explicit[parent]:
@@ -210,7 +213,9 @@ def configure_run(cfg):
         flags.append("int" if m.get("action_interaction") else "plain")
         flags.append("regret" + str(float(m.get("action_regret", 0.))))
     if cfg.train.get("study21"):
-        flags.append("study21")
+        flags.extend(["official", m.name, f"seed{cfg.seed}"])
+        if "conditional" in m:
+            flags.append("pair" + str(m.conditional))
     if cfg.train.get("hardware_profile") == "rtx4090":
         # Same parent directory for the 640 -> 800 transfer despite different microbatches.
         flags.append("rtx4090")

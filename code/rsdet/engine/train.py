@@ -445,6 +445,8 @@ def _train(cfg: Config) -> Dict:
     summary = {"best_val_mAP": None if trainval else best_map, "test": test_metrics, "checkpoint": ckpt_path}
     if selection == "AP50":
         summary["best_val_AP50"] = summary.pop("best_val_mAP")
+        summary["official_digest"] = cfg.data.official_digest
+        summary["seed"] = cfg.seed
     if managed(cfg):
         summary["stage_source"] = stage_source
         summary["checkpoint_selection"] = ("last_trainval" if trainval else

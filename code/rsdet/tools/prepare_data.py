@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--dataset", default="all", choices=["DIOR", "HRRSD", "all"])
     parser.add_argument("--data-root", default=DATA_ROOT, help="datasets 根目录")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ratios", default="0.8,0.1,0.1", help="随机划分比例")
+    parser.add_argument("--ratios", default="0.8,0.1,0.1", help="保留兼容参数，正式数据只读取官方清单")
     parser.add_argument("--sample-fraction", type=float, default=1.0,
                         help="只使用部分样本 (调试/冒烟测试)")
     args = parser.parse_args()
@@ -28,7 +28,7 @@ def main():
     summary = {}
     for name in targets:
         root = os.path.join(args.data_root, name)
-        out = os.path.join(root, "coco")
+        out = os.path.join(root, "coco_official" if args.sample_fraction == 1 else "coco_debug")
         os.makedirs(out, exist_ok=True)
         logger.info(f"==== 处理 {name}: {root} ====")
         try:
@@ -38,7 +38,7 @@ def main():
                 res = prepare_hrrsd(root, out, ratios, args.seed, logger, args.sample_fraction)
             summary[name] = res["stats"]
         except FileNotFoundError as exc:
-            logger.warning(f"跳过 {name}: {exc}")
+            raise FileNotFoundError(f"{name}: {exc}") from exc
     if summary:
         with open(os.path.join(args.data_root, "dataset_stats.json"), "w", encoding="utf-8") as fp:
             json.dump(summary, fp, ensure_ascii=False, indent=2)

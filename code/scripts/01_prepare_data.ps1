@@ -1,7 +1,9 @@
-# 数据准备: VOC XML -> COCO json
-# 用法: .\scripts\01_prepare_data.ps1 [-Dataset DIOR|HRRSD|all]
-param([string]$Dataset = "all")
-$ErrorActionPreference = "Stop"
-Set-Location (Split-Path $PSScriptRoot -Parent)
-& .\.venv\Scripts\Activate.ps1
-python -m rsdet.tools.prepare_data --dataset $Dataset --data-root ..\datasets
+param([ValidateSet('all','DIOR','HRRSD')][string]$Dataset='all')
+$ErrorActionPreference='Stop'
+$python = Join-Path $PSScriptRoot '../.venv/Scripts/python.exe'
+if (!(Test-Path -LiteralPath $python)) { $python = 'python' }
+Push-Location (Split-Path $PSScriptRoot -Parent)
+try {
+    & $python -m rsdet.tools.prepare_data --dataset $Dataset --data-root ../datasets
+    if ($LASTEXITCODE -ne 0) { throw 'Official split conversion failed' }
+} finally { Pop-Location }

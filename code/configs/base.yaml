@@ -3,7 +3,7 @@ seed: 42
 
 data:
   dataset: DIOR
-  annotations_dir: ../datasets/{dataset}/coco
+  annotations_dir: ../datasets/{dataset}/coco_official
   train_size: [640, 640]
   test_size: [640, 640]
   num_workers: 4

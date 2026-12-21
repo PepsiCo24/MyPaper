@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('DIOR','HRRSD')][string]$Dataset,
     [Parameter(Mandatory)][string]$Weights,
     [Parameter(Mandatory)][string]$Out,
-    [ValidateSet('full','no_scene','v2_control','no_cbam','no_asff','no_context')][string]$Variant = 'full'
+    [ValidateSet('full','base','fasterrcnn','retinanet','ours_onestage','v2_control','no_conditional','no_scene','no_cbam','no_asff','no_context','no_ugsf','no_cir','no_interaction','no_regret','dense')][string]$Variant = 'full'
 )
 $Weights = (Resolve-Path -LiteralPath $Weights -ErrorAction Stop).Path
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)

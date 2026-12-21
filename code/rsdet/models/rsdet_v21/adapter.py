@@ -22,6 +22,7 @@ class Options:
     weight_occ: float = .05
     interaction: bool = False
     regret: float = 0.
+    conditional: float = 0.
 
 
 class RoIUpgrade(nn.Module):
@@ -100,7 +101,7 @@ class RoIUpgrade(nn.Module):
                     cl[rows],rg[rows],z[rows],ds[rows],dr[rows],dc[rows],
                     train_info['labels'][rows],train_info['targets'][rows],
                     predictor.cls_score,predictor.bbox_pred,
-                    margin_cls=c.margin_cls,margin_reg=c.margin_reg,regret=c.regret,
+                    margin_cls=c.margin_cls,margin_reg=c.margin_reg,regret=c.regret,conditional=c.conditional,
                     action_logits=None if action_logits is None else action_logits[rows])
             else:
                 lc = lr = (cl[:,0].sum()+rg[:,0].sum())*0.

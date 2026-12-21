@@ -28,7 +28,8 @@ class V2RoIHeads(RoIHeads):
                                        margin_cls=cfg["action_margin_cls"],
                                        margin_reg=cfg["action_margin_reg"],
                                        interaction=cfg.get("action_interaction", False),
-                                       regret=cfg.get("action_regret", 0.))
+                                       regret=cfg.get("action_regret", 0.),
+                                       conditional=cfg.get("conditional", 0.))
         self.cfg = cfg
         self.update_step = 0  # supplied by the trainer, shared by all accumulation microbatches
 

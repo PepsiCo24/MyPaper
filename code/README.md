@@ -4,58 +4,29 @@
 
 正式训练从 code 目录执行。请预先安装 CUDA 版 PyTorch、torchvision 和 requirements.txt 中的依赖。Windows 脚本优先使用 code/.venv/Scripts/python.exe，否则使用当前环境的 python。正式实验需选择单张 CUDA 显卡。
 
-数据统一放在仓库根目录的 `datasets/`：
+数据根目录为仓库下 datasets/DIOR 和 datasets/HRRSD。
 
-```
-datasets/
-├── DIOR/
-│   ├── Annotations/trainval/*.xml
-│   ├── Images/trainval/ Images/test/
-│   └── coco/                # 本框架生成的 COCO json
-└── HRRSD/
-    ├── Annotations/*.xml    # 21,761 个 VOC 标注
-    ├── JpegImages/*.jpg     # 21,761 张
-    ├── labels/*.txt         # 官方 YOLO 标注
-    ├── ImageSets/Main/*.txt # 官方 train/val/test 划分
-    ├── coco/                # 本框架生成的 COCO json
-    └── Classes.csv          # 类别索引
-```
-
-把 VOC XML 标注转换为统一 COCO 格式（DIOR 按 8:1:1 随机划分，HRRSD 使用官方划分）：
-
-```bash
-python -m rsdet.tools.prepare_data --dataset all
-```
-
-输出：`instances_{train,val,test}.json`、`instances_all.json`、`stats.json`
-（含类别分布、small/medium/large 目标占比，可直接用于论文表 1）。
-
-已有完整标注时请跳过数据准备，避免重建固定划分。
-
-## 正式实验
-
-| 数据集 | 阶段 | 微批 × 梯度累积 | 最终权重 |
-|---|---|---|---|
-| DIOR | 640 × 100 轮 → 800 × 40 轮 | 8 × 1 → 4 × 2 | 第二阶段 best_map50.pth |
-| HRRSD | 640 × 200 轮 | 4 × 2 | last_model.pth |
+从 code 目录操作。使用开发者发布的 ImageSets/Main 下 train.txt、val.txt、test.txt，提供完整图像和水平框 XML。若同时有旋转标注，请将水平框放在名称含 Horizontal 或 HBB 的目录。首次转换生成 coco_official，旧 coco 不参与。已有新格式标注时跳过转换。脚本只训练，评测需显式调用。
 
 ```powershell
-# 任选数据集，默认 Full。DIOR 自动按阶段串行。
-.\scripts\02_train_dior.ps1
-.\scripts\03_train_hrrsd.ps1
-# 只训练三个分组留一变体
-.\scripts\05_ablation.ps1 -Dataset DIOR
-# 如需从头运行全部六个变体、两个数据集，以下入口替代上面三条
+.\scripts\01_prepare_data.ps1 -Dataset all
+# 全部 48 个阶段，或按需用下方分组入口，勿重复运行
 .\scripts\run_all.ps1
+# 分组方案（以 DIOR 为例）
+.\scripts\07_compare.ps1 -Dataset DIOR
+.\scripts\05_ablation.ps1 -Dataset DIOR
+# 单变体示例（与上述队列二选一）
+.\scripts\02_train_dior.ps1 -Variant full -Seed 43
+.\scripts\03_train_hrrsd.ps1 -Variant full -Seed 43
 ```
 
-指定单个变体时使用 -Variant，允许 full、v2_control、no_scene、no_cbam、no_asff、no_context。各阶段主配置独立继承 configs/base.yaml。`v2_control` 是 v2.1 的同协议对照。分组消融统一使用 `scripts/05_ablation.ps1`。Faster R-CNN、RetinaNet 和 Ours-1stage 配置供基线对比使用，CPU 冒烟配置仅供调试。
+评测示例中 $Weights 指向对应末轮 last_model.pth，权重和配置的种子须一致。增加 -NoTTA 并更换输出文件可做单视图诊断。
 
-脚本遇错即停，不清理已有结果。续训用 python -m rsdet.tools.train --config 对应阶段配置 --resume 对应阶段断点。若 DIOR 第一阶段已完成，请直接使用对应的 dior_800 配置。
+```powershell
+.\scripts\04_evaluate.ps1 -Dataset DIOR -Variant full -Seed 42 -Weights $Weights -Out results/dior_full_42.json
+```
 
-## 最新参数与断点
-
-三个阶段统一使用 `scale_rank: 128`。v2.1 选择器启用 `action_interaction: true` 和 `action_regret: 0.25`，v2_control 仅使用相同的尺度投影。旧权重不可作为新实验的起点。采用补充实验覆盖项时，请用 Python 入口，并在接续、评测时保持相同的模型参数。
+已完成第一阶段时仅用 Python 入口启动对应的 dior_800 配置。中断后以同阶段配置和 --resume 指定断点，非默认种子追加 --set seed=43 或 seed=44。
 
 ## RTX 4090 吞吐记录
 
