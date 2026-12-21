@@ -26,7 +26,9 @@ class V2RoIHeads(RoIHeads):
                                        start=cfg["aux_warmup_steps"], every=cfg["gain_interval"],
                                        activate=cfg["action_start"], chunk=cfg["roi_chunk"],
                                        margin_cls=cfg["action_margin_cls"],
-                                       margin_reg=cfg["action_margin_reg"])
+                                       margin_reg=cfg["action_margin_reg"],
+                                       interaction=cfg.get("action_interaction", False),
+                                       regret=cfg.get("action_regret", 0.))
         self.cfg = cfg
         self.update_step = 0  # supplied by the trainer, shared by all accumulation microbatches
 

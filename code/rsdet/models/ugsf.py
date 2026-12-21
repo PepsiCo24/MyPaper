@@ -21,8 +21,16 @@ class UGSF(nn.Module):
         self.summary = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 64), nn.SiLU())
         # Fixed slots: unchanged, finer, coarser. Jointly condition on all slots.
         self.router = nn.Sequential(nn.Linear(3 * 64 + 2 + 2, 64), nn.SiLU(), nn.Linear(64, 6))
-        self.cls = residual(width, width)
-        self.reg = residual(width, width)
+        rank = cfg.get("scale_rank", 0)
+        if type(rank) is not int or not 0 <= rank < width:
+            raise ValueError("scale_rank must be zero (dense) or smaller than the RoI width")
+        # A common channel basis, applied to two different routed differences.
+        # Independent diagonal paths keep a full-width response in each task.
+        self.basis = nn.Linear(width, rank, bias=False) if rank else None
+        if rank:
+            self.diagonal = nn.Parameter(torch.zeros(2, width))
+        self.cls = residual(rank or width, width)
+        self.reg = residual(rank or width, width)
         self.register_buffer("gain_power", torch.zeros(2))
         self.register_buffer("gain_count", torch.zeros(2))
 
@@ -74,8 +82,15 @@ class UGSF(nn.Module):
             logw = logits.masked_fill(~mask[:, None], -torch.inf).log_softmax(-1)
             delta = logw[:, :, 1:].exp() @ (vectors[:, 1:] - vectors[:, :1])
         active = valid.any(1, keepdim=True)
-        ds = torch.where(active, self.cls(delta[:, 0].to(z.dtype)), 0.)
-        dr = torch.where(active, self.reg(delta[:, 1].to(z.dtype)), 0.)
+        x = delta.to(z.dtype)
+        if self.basis is None:
+            ds, dr = self.cls(x[:, 0]), self.reg(x[:, 1])
+        else:
+            compact = self.basis(x)
+            direct = x * self.diagonal.to(x.dtype)
+            ds = self.cls(compact[:, 0]) + direct[:, 0]
+            dr = self.reg(compact[:, 1]) + direct[:, 1]
+        ds, dr = torch.where(active, ds, 0.), torch.where(active, dr, 0.)
         state = (candidates.detach(), mask, logits)
         if increments:
             return ds, dr, state

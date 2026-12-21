@@ -11,6 +11,9 @@ data:
   prefetch_factor: 2
 model:
   version: v2_1
+  scale_rank: 128
+  action_interaction: true
+  action_regret: 0.25
   backbone: resnet50
   size: 640
   aspect_ratios: [0.25, 0.5, 1.0, 2.0, 4.0]

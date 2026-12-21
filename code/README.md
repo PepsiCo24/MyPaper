@@ -53,6 +53,10 @@ python -m rsdet.tools.prepare_data --dataset all
 
 脚本遇错即停，不清理已有结果。续训用 python -m rsdet.tools.train --config 对应阶段配置 --resume 对应阶段断点。若 DIOR 第一阶段已完成，请直接使用对应的 dior_800 配置。
 
+## 最新参数与断点
+
+三个阶段统一使用 `scale_rank: 128`。v2.1 选择器启用 `action_interaction: true` 和 `action_regret: 0.25`，v2_control 仅使用相同的尺度投影。旧权重不可作为新实验的起点。采用补充实验覆盖项时，请用 Python 入口，并在接续、评测时保持相同的模型参数。
+
 ## 最终评测
 
 训练不自动使用测试集。锁定权重后，使用 04_evaluate.ps1 并明确提供 -Dataset、-Variant、-Weights 和 -Out。原图与水平翻转合并后按类别 NMS，主表只用 mAP50。跨数据集评测为独立诊断，不进入主表。详见根目录实验方案。

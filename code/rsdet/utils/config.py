@@ -114,7 +114,15 @@ def resolve_model(model):
         if value < 0 or (not value and key in ("gain_interval", "roi_chunk",
                                                "route_temperature", "context_temperature")):
             raise ValueError(f"Invalid model.{key}")
+    rank = m.get("scale_rank", 0)
+    if type(rank) is not int or not 0 <= rank < 1024:
+        raise ValueError("scale_rank must be an integer in [0, 1024)")
     if version == "v2_1":
+        if type(m.get("action_interaction", False)) is not bool:
+            raise ValueError("action_interaction must be a boolean")
+        regret = m.get("action_regret", 0.)
+        if type(regret) not in (int, float) or not 0 <= regret <= 1:
+            raise ValueError("action_regret must be in [0, 1]")
         if not (m.cir or m.ugsf):
             raise ValueError("v2_1 needs a residual action; select v2 for both disabled")
         if not isinstance(m.setdefault("scene", True), bool):
@@ -141,11 +149,12 @@ def merge_options(base, overrides):
     if not isinstance(explicit, dict) or not isinstance(out.get("model"), dict):
         return out
     if explicit.get("version") == "legacy" and base.get("model", {}).get("version") in ("v2", "v2_1"):
-        for key in (*V2_DEFAULTS, "ugsf", "cir"):
+        for key in (*V2_DEFAULTS, "ugsf", "cir", "scale_rank"):
             if key not in explicit:
                 out.model.pop(key, None)
     if explicit.get("version") in ("legacy", "v2") and base.get("model", {}).get("version") == "v2_1":
-        for key in ("scene","action_start","action_margin_cls","action_margin_reg"):
+        for key in ("scene","action_start","action_margin_cls","action_margin_reg",
+                    "action_interaction","action_regret"):
             out.model.pop(key, None)
     for parent, child in GROUPS:
         if parent in explicit and child not in explicit and not explicit[parent]:
@@ -195,6 +204,11 @@ def configure_run(cfg):
         flags.extend(["ugsf" if m.ugsf else "nougsf", "cir" if m.cir else "nocir"])
     if m.get("version") == "v2_1":
         flags.append("scene" if m.scene else "noscene")
+    if "scale_rank" in m:
+        flags.append(f"r{m.scale_rank}")
+    if m.get("version") == "v2_1" and ("action_interaction" in m or "action_regret" in m):
+        flags.append("int" if m.get("action_interaction") else "plain")
+        flags.append("regret" + str(float(m.get("action_regret", 0.))))
     if cfg.train.get("study21"):
         flags.append("study21")
     if cfg.train.get("hardware_profile") == "rtx4090":

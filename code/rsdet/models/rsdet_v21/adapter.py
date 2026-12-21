@@ -20,6 +20,8 @@ class Options:
     weight_cls: float = .05
     weight_reg: float = .05
     weight_occ: float = .05
+    interaction: bool = False
+    regret: float = 0.
 
 
 class RoIUpgrade(nn.Module):
@@ -36,7 +38,9 @@ class RoIUpgrade(nn.Module):
         if min(c.margin_cls,c.margin_reg,c.weight_cls,c.weight_reg,c.weight_occ)<0:
             raise ValueError("negative margin or loss weight")
         self.scene = SceneEvidence(c.channels) if c.scene else None
-        self.policy = ResidualPolicy(c.dim)
+        if not 0 <= c.regret <= 1 or type(c.interaction) is not bool:
+            raise ValueError("invalid interaction or regret option")
+        self.policy = ResidualPolicy(c.dim, interaction=c.interaction)
 
     def forward(self,p3,boxes,sizes,z,ds,dr,dc,scale_ok,ring_ok,*,
                 step=None,train_info=None,predictor=None,force_v2=False,stride=None):
@@ -54,6 +58,12 @@ class RoIUpgrade(nn.Module):
             if self.training:
                 raise ValueError("use the original v2 factory for v2 training")
             return z+ds+dc,z+dr,losses
+        signal = action_logits = None
+        if c.interaction:
+            if predictor is None:
+                raise ValueError("interaction needs the detector's linear classifier")
+            signal, action_logits = self.policy.action_evidence(
+                z, ds, dc, scale_ok, ring_ok, predictor.cls_score)
         if self.scene is not None:
             maps,logits = self.scene(p3)
             if self.training:
@@ -73,21 +83,25 @@ class RoIUpgrade(nn.Module):
                     e = torch.cat([geo.new_zeros((len(bb),12)),geo],1)
                 # Use v2 validity flags in every arm so scene ablation is matched.
                 parts.append(self.policy(z[ix],ds[ix],dr[ix],dc[ix],e,scale_ok[ix],
-                                         ring_ok[ix],active=active,use_scene=c.scene))
+                                         ring_ok[ix],active=active,use_scene=c.scene,
+                                         signal=None if signal is None else signal[ix]))
                 offset += len(bb)
         if not parts:
             es = z.new_empty((0,14))
-            parts = [self.policy(z,ds,dr,dc,es,scale_ok,ring_ok,active=active)]
+            parts = [self.policy(z,ds,dr,dc,es,scale_ok,ring_ok,active=active,signal=signal)]
         cls,reg,cl,rg = [torch.cat(group,0) for group in zip(*parts)]
         if self.training:
             if step>=c.start and (step-c.start)%c.every==0:
                 m = train_info['sampled']
                 if m.dtype!=torch.bool or m.shape!=(z.shape[0],):
                     raise ValueError("sampled must be a Boolean vector")
+                rows = torch.where(m)[0]
                 lc,lr = self.policy.supervision(
-                    cl[m],rg[m],z[m],ds[m],dr[m],dc[m],train_info['labels'][m],
-                    train_info['targets'][m],predictor.cls_score,predictor.bbox_pred,
-                    margin_cls=c.margin_cls,margin_reg=c.margin_reg)
+                    cl[rows],rg[rows],z[rows],ds[rows],dr[rows],dc[rows],
+                    train_info['labels'][rows],train_info['targets'][rows],
+                    predictor.cls_score,predictor.bbox_pred,
+                    margin_cls=c.margin_cls,margin_reg=c.margin_reg,regret=c.regret,
+                    action_logits=None if action_logits is None else action_logits[rows])
             else:
                 lc = lr = (cl[:,0].sum()+rg[:,0].sum())*0.
             losses.update(loss_v21_cls=lc*c.weight_cls,loss_v21_reg=lr*c.weight_reg)

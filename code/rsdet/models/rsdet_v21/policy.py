@@ -115,17 +115,43 @@ class ResidualPolicy(nn.Module):
     Regression order: neither, scale. Delta inputs are AFTER v2 projections/gates.
     Always pass zero deltas and false availability for disabled branches.
     """
-    def __init__(self, dim=1024, hidden=64):
+    def __init__(self, dim=1024, hidden=64, interaction=False):
         super().__init__()
         self.project = nn.Sequential(nn.LayerNorm(dim),nn.Linear(dim,hidden),nn.SiLU())
-        self.head = nn.Sequential(nn.Linear(hidden+14,hidden),nn.SiLU(),nn.Linear(hidden,6))
+        self.interaction = interaction
+        self.head = nn.Sequential(nn.Linear(hidden+14+4*int(interaction),hidden),nn.SiLU(),nn.Linear(hidden,6))
         nn.init.zeros_(self.head[-1].bias)
         nn.init.normal_(self.head[-1].weight,std=.001)
         self.register_buffer("actions", torch.tensor([[0,0],[1,0],[0,1],[1,1]],
                                                     dtype=torch.bool),persistent=False)
 
+    @staticmethod
+    @torch.no_grad()
+    def action_evidence(z, ds, dc, scale_ok, ring_ok, cls_score):
+        """Exact CE interaction for an affine classifier, without knowing y.
+
+        For a logit shift v, KL(p0 || pv) = log E_p0 exp(v) - E_p0 v.
+        Subtracting both individual KLs from the joint KL cancels all linear
+        terms, as in CE(11)-CE(10)-CE(01)+CE(00). No extra learned classifier.
+        """
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            base = cls_score(z.detach().float())
+            shifts = F.linear(torch.stack((ds, dc), 1).float(), cls_score.weight.float())
+            available = torch.stack((scale_ok, ring_ok), 1).bool()
+            shifts = shifts.masked_fill(~available[..., None], 0.)
+            shifts = torch.cat((shifts, shifts.sum(1, keepdim=True)), 1)
+            logits = torch.cat((base[:, None], base[:, None] + shifts), 1)
+            normalizer = logits.logsumexp(-1)
+            gap = normalizer[:, 1:] - normalizer[:, :1]
+            kl = (gap - (shifts * base.softmax(-1)[:, None]).sum(-1)).clamp_min(0.)
+            interaction = gap[:, 2] - gap[:, 0] - gap[:, 1]
+            interaction = interaction.masked_fill(~available.all(1), 0.)
+            signed = interaction.sign() * interaction.abs().log1p()
+            signal = torch.cat((kl.log1p(), signed[:, None]), 1)
+            return signal.masked_fill(~torch.isfinite(signal), 0.), logits
+
     def forward(self,z,scale_cls,scale_reg,ring_cls,evidence,scale_ok,ring_ok,
-                *,active, use_scene=True):
+                *,active, use_scene=True, signal=None):
         """active=False bypasses extra selection (initial v2 behavior).
         Returns final cls/reg vectors and masked policy logits for training.
         During warmup calculate labels before activating the hard selector.
@@ -140,6 +166,10 @@ class ResidualPolicy(nn.Module):
         features = evidence.detach().float()
         if not use_scene:
             features = torch.cat((torch.zeros_like(features[:,:12]),features[:,12:]),1)
+        if self.interaction:
+            if signal is None or signal.shape != (n, 4):
+                raise ValueError("missing or misaligned action evidence")
+            features = torch.cat((features, signal.detach()), 1)
         obj = self.project(z.detach().float())
         raw = self.head(torch.cat((obj,features.to(obj.dtype)),1)).float()
         one = torch.ones_like(s)
@@ -158,39 +188,53 @@ class ResidualPolicy(nn.Module):
         return cls,reg,cl,rg
 
     @staticmethod
+    def _decision_loss(scores, costs, rows, regret):
+        """Costs are detached. Mask unavailable actions before softmax and min."""
+        valid = torch.isfinite(scores) & torch.isfinite(costs)
+        keep = rows & valid[:, 0]
+        # Give ignored rows one finite dummy action to avoid all -inf softmax.
+        valid = valid & keep[:, None]
+        valid[:, 0] = True
+        safe = scores.float().masked_fill(~valid, -torch.inf)
+        safe = safe.masked_fill(~keep[:, None], 0.)
+        costs = costs.detach().masked_fill(~valid, torch.inf).masked_fill(~keep[:, None], 0.)
+        best, choice = costs.min(1)
+        ce = F.cross_entropy(safe, choice, reduction="none")
+        if regret:
+            excess = (costs - best[:, None]).masked_fill(~valid, 0.)
+            # Saturate extreme penalties and damp nearly tied actions.
+            penalty = excess / (excess + .1)
+            ce = ce + regret * (safe.softmax(1) * penalty).sum(1)
+        return ce.masked_fill(~keep, 0.).sum() / keep.sum().clamp_min(1)
+
+    @staticmethod
     def supervision(cl,rg,z,scale_cls,scale_reg,ring_cls,labels,targets,
-                    cls_score,bbox_pred,*,margin_cls=.01,margin_reg=.01):
-        """Call ONCE on concatenated sampled rows for the entire minibatch.
-        cls_score and bbox_pred must be the existing pure linear predictor layers.
-        labels: int64, background 0, ignore <0; targets: encoded offsets [N,4].
-        Sums over 4 coordinates, SmoothL1 beta=1/9. No GT needed at inference.
-        """
-        if min(margin_cls,margin_reg)<0:
-            raise ValueError("nonnegative per-branch margins required")
-        zero = (cl[:,0].sum()+rg[:,0].sum())*0.
-        valid, pos = labels>=0, labels>0
-        loss_cls,loss_reg = zero,zero
-        if labels[valid].numel():
-            with torch.no_grad(), torch.autocast(device_type=z.device.type, enabled=False):
-                base = z[valid].float()
-                ds,dc = scale_cls[valid].float(),ring_cls[valid].float()
-                losses = torch.stack([
-                    F.cross_entropy(cls_score(v).float(),labels[valid],reduction='none')
-                    for v in (base,base+ds,base+dc,base+ds+dc)],1)
-                costs = losses + losses.new_tensor([0,1,1,2])*margin_cls
-                costs.masked_fill_(~torch.isfinite(cl[valid]),torch.inf)
-                y = costs.argmin(1)
-            loss_cls = F.cross_entropy(cl[valid],y)
-        if labels[pos].numel():
-            with torch.no_grad(), torch.autocast(device_type=z.device.type, enabled=False):
-                y = labels[pos]
-                rows = torch.arange(y.shape[0],device=y.device)
-                def box_loss(v):
-                    pred = bbox_pred(v.float()).float().reshape(y.shape[0],-1,4)[rows,y]
-                    return F.smooth_l1_loss(pred,targets[pos].float(),beta=1/9,
-                                            reduction="none").sum(1)
-                cost0 = box_loss(z[pos])
-                cost1 = box_loss(z[pos].float()+scale_reg[pos].float())+margin_reg
-                choose = ((cost1<cost0)&torch.isfinite(rg[pos,1])).long()
-            loss_reg = F.cross_entropy(rg[pos],choose)
-        return loss_cls,loss_reg
+                    cls_score,bbox_pred,*,margin_cls=.01,margin_reg=.01,
+                    action_logits=None,regret=0.):
+        """Reuse label-free logits on sampled rows. Only positives supervise boxes."""
+        if min(margin_cls,margin_reg)<0 or not 0 <= regret <= 1:
+            raise ValueError("invalid action cost settings")
+        if not len(labels):
+            zero = (cl[:,0].sum()+rg[:,0].sum())*0.
+            return zero, zero
+        with torch.no_grad(), torch.autocast(device_type=z.device.type, enabled=False):
+            base = z.float()
+            if action_logits is None:
+                ds, dc = scale_cls.float(), ring_cls.float()
+                action_logits = cls_score(torch.stack((base,base+ds,base+dc,base+ds+dc),1))
+            y = labels.clamp_min(0)
+            losses = F.cross_entropy(action_logits.float().flatten(0,1),
+                                     y.repeat_interleave(4), reduction="none").view(-1,4)
+            costs = losses + losses.new_tensor([0,1,1,2])*margin_cls
+            pos = torch.where(labels > 0)[0]
+            if len(pos):
+                pair = torch.stack((base[pos], base[pos]+scale_reg[pos].float()), 1)
+                pred = bbox_pred(pair).reshape(len(pos),2,-1,4)
+                pred = pred.gather(2, y[pos,None,None,None].expand(-1,2,1,4)).squeeze(2)
+                offsets = targets[pos,None].float().expand_as(pred)
+                box = F.smooth_l1_loss(pred, offsets, beta=1/9, reduction="none").sum(-1)
+                box[:, 1] += margin_reg
+        lc = ResidualPolicy._decision_loss(cl, costs, labels>=0, regret)
+        lr = (ResidualPolicy._decision_loss(rg[pos], box, labels[pos]>0, regret)
+              if len(pos) else rg[:, 0].sum()*0.)
+        return lc, lr

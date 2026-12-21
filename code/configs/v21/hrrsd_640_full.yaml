@@ -11,6 +11,9 @@ data:
   prefetch_factor: 2
 model:
   version: v2_1
+  scale_rank: 128
+  action_interaction: true
+  action_regret: 0.25
   backbone: resnet101
   size: 640
   roi_chunk: 64
