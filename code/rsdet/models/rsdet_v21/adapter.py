@@ -27,7 +27,7 @@ class Options:
 class RoIUpgrade(nn.Module):
     """Single-device RoI batches, concatenated in image order.
     Keep this module OUT of legacy and v2 factories. Register once in __init__.
-    train_info: dict with gt_boxes (list), labels, targets, sampled (bool tensor).
+    train_info: dict with gt_boxes (list), labels, targets, sampled_rows (or a sampled mask).
     The sampler belongs to v2. Reuse the same fixed sampled indices for all actions.
     """
     def __init__(self, **options):
@@ -69,33 +69,33 @@ class RoIUpgrade(nn.Module):
             if self.training:
                 losses['loss_v21_occ'] = c.weight_occ*self.scene.occupancy_loss(
                     logits,train_info['gt_boxes'],sizes,stride)
-        offset,parts = 0,[]
-        active = not self.training or step>=c.activate
-        for i,b in enumerate(boxes):
-            for bb in b.split(c.chunk):
-                if len(bb)==0:
-                    continue
-                ix = slice(offset,offset+len(bb))
-                if self.scene is not None:
-                    e,_ = SceneEvidence.pool_image(maps[i],bb,sizes[i],stride)
-                else:
-                    geo = ((bb[:,2:]-bb[:,:2]).float().clamp_min(1)/stride).log()
-                    e = torch.cat([geo.new_zeros((len(bb),12)),geo],1)
-                # Use v2 validity flags in every arm so scene ablation is matched.
-                parts.append(self.policy(z[ix],ds[ix],dr[ix],dc[ix],e,scale_ok[ix],
-                                         ring_ok[ix],active=active,use_scene=c.scene,
-                                         signal=None if signal is None else signal[ix]))
-                offset += len(bb)
-        if not parts:
-            es = z.new_empty((0,14))
-            parts = [self.policy(z,ds,dr,dc,es,scale_ok,ring_ok,active=active,signal=signal)]
-        cls,reg,cl,rg = [torch.cat(group,0) for group in zip(*parts)]
+        # Pool only the three scalar maps in larger blocks. The expensive
+        # 256-channel CIR / adjacent RoI feature blocks retain their own limit.
+        evidence = []
+        if self.scene is not None:
+            for i, b in enumerate(boxes):
+                for bb in b.split(512):
+                    if len(bb):
+                        e, _ = SceneEvidence.pool_image(maps[i], bb, sizes[i], stride,
+                                                        offsets=self.scene.offsets)
+                        evidence.append(e)
+            e = torch.cat(evidence, 0) if evidence else z.new_empty((0, 14))
+        else:
+            all_boxes = torch.cat(boxes, 0) if boxes else z.new_empty((0, 4))
+            geo = ((all_boxes[:,2:]-all_boxes[:,:2]).float().clamp_min(1)/stride).log()
+            e = torch.cat((geo.new_zeros((len(z),12)),geo),1)
+        # Row-wise LayerNorm and MLP do not mix proposals or images.
+        cls, reg, cl, rg = self.policy(
+            z, ds, dr, dc, e, scale_ok, ring_ok, active=not self.training or step>=c.activate,
+            use_scene=c.scene, signal=signal)
         if self.training:
             if step>=c.start and (step-c.start)%c.every==0:
-                m = train_info['sampled']
-                if m.dtype!=torch.bool or m.shape!=(z.shape[0],):
-                    raise ValueError("sampled must be a Boolean vector")
-                rows = torch.where(m)[0]
+                rows = train_info.get("sampled_rows")
+                if rows is None:
+                    m = train_info['sampled']
+                    if m.dtype!=torch.bool or m.shape!=(z.shape[0],):
+                        raise ValueError("sampled must be a Boolean vector")
+                    rows = torch.where(m)[0]
                 lc,lr = self.policy.supervision(
                     cl[rows],rg[rows],z[rows],ds[rows],dr[rows],dc[rows],
                     train_info['labels'][rows],train_info['targets'][rows],

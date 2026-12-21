@@ -57,6 +57,12 @@ python -m rsdet.tools.prepare_data --dataset all
 
 三个阶段统一使用 `scale_rank: 128`。v2.1 选择器启用 `action_interaction: true` 和 `action_regret: 0.25`，v2_control 仅使用相同的尺度投影。旧权重不可作为新实验的起点。采用补充实验覆盖项时，请用 Python 入口，并在接续、评测时保持相同的模型参数。
 
+## RTX 4090 吞吐记录
+
+新实验默认 `train.fast_io=true`。训练进程跨轮复用，输入按微批以 uint8 上传，框与类别分别合并。图像在 GPU 上归一化。每轮的吞吐与峰值显存写入 `throughput.csv`。新目录带 `_fastio`，恢复和 DIOR 两阶段接续均须保持输入模式一致。使用已开始的旧实验时请沿用原提交，避免改变样本顺序。Windows 内存紧张时可在新实验开始前将三个主配置中的 `data.num_workers` 从 4 统一降到 2 或 0。
+
+最终 TTA 在 CUDA 上默认按每个视图 2 张推理，评测 JSON 的 `tta_passes` 记录耗时与图像吞吐。可在 Python 评测命令末尾添加 `--set train.tta_batch_size=1` 恢复逐图推理，所有正式变体需统一设置。
+
 ## 最终评测
 
 训练不自动使用测试集。锁定权重后，使用 04_evaluate.ps1 并明确提供 -Dataset、-Variant、-Weights 和 -Out。原图与水平翻转合并后按类别 NMS，主表只用 mAP50。跨数据集评测为独立诊断，不进入主表。详见根目录实验方案。

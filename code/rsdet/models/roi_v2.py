@@ -89,8 +89,9 @@ class V2RoIHeads(RoIHeads):
         geom = torch.stack((wh.sum(1), wh[:, 0] - wh[:, 1]), 1)
         upgraded = self.upgrade is not None
         cls = reg = z
-        if upgraded:
+        if upgraded and self.ugsf is None:
             cls = reg = torch.zeros_like(z)
+        if upgraded and self.cir is None:
             delta = torch.zeros_like(z)
         route = rings = None
         if self.ugsf is not None:
@@ -104,18 +105,20 @@ class V2RoIHeads(RoIHeads):
             if not upgraded:
                 cls = cls + delta
         sampled = None
-        if upgraded and self.training:
+        gain_offset = self.update_step - self.cfg["aux_warmup_steps"]
+        gain_step = gain_offset >= 0 and gain_offset % self.cfg["gain_interval"] == 0
+        if upgraded and self.training and (self.cir is not None or gain_step):
             sampled = self._sample_aux(z, labels)
         aux = self._losses(z, route, rings, geom, ids, boxes, features, targets, labels,
                            regression, sampled) if self.training else {}
         if upgraded:
             info = None
             if self.training:
-                idx, y, _ = sampled
-                selected = torch.zeros_like(y, dtype=torch.bool)
-                selected[idx] = True
-                info = dict(gt_boxes=[t["boxes"] for t in targets], labels=y,
-                            targets=torch.cat(regression), sampled=selected)
+                info = dict(gt_boxes=[t["boxes"] for t in targets])
+                if gain_step:
+                    idx, y, _ = sampled
+                    # Match the previous Boolean selection order without a second nonzero.
+                    info.update(labels=y, targets=torch.cat(regression), sampled_rows=idx.sort().values)
             off = torch.zeros_like(ids, dtype=torch.bool)
             scale_ok = route[1][:, 1:].any(1) if route is not None else off
             ring_ok = rings[3] if rings is not None else off

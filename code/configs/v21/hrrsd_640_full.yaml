@@ -28,6 +28,8 @@ train:
   lr: 0.005
   warmup_epochs: 2
   hardware_profile: rtx4090
+  fast_io: true
+  tta_batch_size: 2
   device: cuda
   batch_size: 4
   accumulate: 2

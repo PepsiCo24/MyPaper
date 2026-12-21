@@ -214,6 +214,8 @@ def configure_run(cfg):
     if cfg.train.get("hardware_profile") == "rtx4090":
         # Same parent directory for the 640 -> 800 transfer despite different microbatches.
         flags.append("rtx4090")
+        if cfg.train.get("fast_io"):
+            flags.append("fastio")
     stage = cfg.train.get("stage", "single")
     suffix = os.path.join("rsdet_" + m.get("version", "legacy"), cfg.data.dataset,
                           "_".join(flags), stage)

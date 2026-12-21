@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from time import perf_counter
 
 import torch
 from torch.utils.data import DataLoader
@@ -110,7 +111,14 @@ def main():
     views = [(k, a, b) for k in ks for (a, b) in flip_opts]
     print("views:", views, "scales:", args.scales, flush=True)
 
+    tuned = cfg.train.get("hardware_profile") == "rtx4090" and device.type == "cuda"
+    batch = int(cfg.train.get("tta_batch_size", 1)) if tuned else 1
+    workers = int(cfg.data.get("num_workers", 0)) if tuned else 0
+    io = {"pin_memory": tuned, "num_workers": workers}
+    if workers:
+        io["prefetch_factor"] = int(cfg.data.get("prefetch_factor", 2))
     store = {}
+    timing = []
     ref_ds = None
     for s in args.scales:
         ds = CocoDetectionDataset(ann_file, transforms=build_eval_transforms({**cfg.data, "test_size": [s, s]}),
@@ -118,8 +126,7 @@ def main():
         if managed(cfg) and ds.classes != classes:
             raise ValueError("TTA dataset and checkpoint class order differ")
         ref_ds = ref_ds or ds
-        batch = int(cfg.train.get("eval_batch_size", 2))
-        loader = DataLoader(ds, batch_size=batch, shuffle=False, num_workers=0, collate_fn=collate_fn)
+        loader = DataLoader(ds, batch_size=batch, shuffle=False, collate_fn=collate_fn, **io)
         mcfg = dict(mcfg0)
         mcfg["size"] = s
         mcfg["min_size"] = s
@@ -128,19 +135,28 @@ def main():
         model.load_state_dict(ckpt["model"])
         model.eval()
         n_done = 0
-        with torch.no_grad():
+        if tuned:
+            torch.cuda.synchronize(device)
+        started = perf_counter()
+        with torch.inference_mode():
             for images, targets in loader:
-                for img, t in zip(images, targets):
-                    iid = int(t["image_id"])
-                    oh, ow = t["orig_size"].tolist()
-                    sx, sy = ow / float(s), oh / float(s)
-                    for k, fh, fv in views:
+                # One image upload, then create views on device. Keep each view
+                # separate so the peak detector batch never exceeds the limit.
+                originals = [img.to(device, non_blocking=tuned) for img in images]
+                for k, fh, fv in views:
+                    inputs = []
+                    for img in originals:
                         v = torch.rot90(img, k, dims=[1, 2]) if k else img
                         if fh:
                             v = torch.flip(v, dims=[2])
                         if fv:
                             v = torch.flip(v, dims=[1])
-                        out = model([v.to(device)])[0]
+                        inputs.append(v)
+                    outputs = model(inputs)
+                    for out, t in zip(outputs, targets, strict=True):
+                        iid = int(t["image_id"])
+                        oh, ow = t["orig_size"].tolist()
+                        sx, sy = ow / float(s), oh / float(s)
                         b = out["boxes"].detach().cpu().float().clone()
                         if fv and len(b):
                             y1 = b[:, 1].clone()
@@ -160,10 +176,13 @@ def main():
                             "scores": out["scores"].detach().cpu().float(),
                             "labels": out["labels"].detach().cpu().long(),
                         })
-                    n_done += 1
-                    if n_done % 200 == 0:
-                        print("  scale %d: %d/%d" % (s, n_done, len(ds)), flush=True)
-        print("scale done:", s, flush=True)
+                n_done += len(targets)
+                if n_done % 200 < len(targets):
+                    print("  scale %d: %d/%d" % (s, n_done, len(ds)), flush=True)
+        elapsed = max(perf_counter() - started, 1e-9)
+        timing.append(dict(scale=s, images=n_done, views=len(views), batch=batch,
+                           seconds=elapsed, images_per_second=n_done/elapsed))
+        print("scale done:", s, timing[-1], flush=True)
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -182,6 +201,7 @@ def main():
                                    "bbox": [b[0], b[1], b[2] - b[0], b[3] - b[1]],
                                    "score": float(sc)})
     metrics = ev.compute(verbose=True)
+    metrics["tta_passes"] = timing
     metrics["view_config"] = {"scales": args.scales, "views": [[int(k), bool(a), bool(b)] for k, a, b in views], "iou": args.iou}
     if frozen:
         metrics["protocol_record"] = {

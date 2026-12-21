@@ -15,6 +15,10 @@ class SceneEvidence(nn.Module):
         self.foreground = nn.Sequential(nn.Conv2d(channels, width, 1),
                                         nn.SiLU(), nn.Conv2d(width, 1, 1))
         nn.init.constant_(self.foreground[-1].bias, -2.)
+        axis = (torch.arange(16, dtype=torch.float32) + .5) / 8 - 1
+        yy, xx = torch.meshgrid(axis, axis, indexing="ij")
+        self.register_buffer("offsets", torch.stack((xx, yy), -1).reshape(1, -1, 2),
+                             persistent=False)
 
     def forward(self, p3):
         # A separate auxiliary predictor: gradients do not alter v2 backbone.
@@ -26,6 +30,7 @@ class SceneEvidence(nn.Module):
             pad = F.pad(x, (1, 1, 1, 1), mode="replicate")
             gx = pad[:, :, 1:-1, 2:] - pad[:, :, 1:-1, :-2]
             gy = pad[:, :, 2:, 1:-1] - pad[:, :, :-2, 1:-1]
+            del pad, x
             # Structure tensor coherence. Flat cells produce zero, not NaN.
             a = _smooth(gx.square().mean(1, keepdim=True))
             b = _smooth(gy.square().mean(1, keepdim=True))
@@ -71,7 +76,7 @@ class SceneEvidence(nn.Module):
 
     @staticmethod
     @torch.no_grad()
-    def pool_image(maps, boxes, size, stride=8, side=16):
+    def pool_image(maps, boxes, size, stride=8, side=16, *, offsets=None):
         """One image [3,H,W], one RoI chunk [N,4] in transformed pixels.
         Returns [N,14] and ring-valid bool [N]. Keep row order of v2.
         Grid follows CIR and unaligned RoIAlign at x * scale.
@@ -86,13 +91,15 @@ class SceneEvidence(nn.Module):
         boxes = boxes.float()
         wh = boxes[:,2:]-boxes[:,:2]
         center = (boxes[:,2:]+boxes[:,:2])/2
-        t = (torch.arange(side,device=maps.device,dtype=torch.float32)+.5)*2/side-1
-        yy,xx = torch.meshgrid(t,t,indexing="ij")
-        offsets = torch.stack((xx,yy),-1).reshape(1,-1,2)
+        if offsets is None:
+            t = (torch.arange(side,device=maps.device,dtype=torch.float32)+.5)*2/side-1
+            yy,xx = torch.meshgrid(t,t,indexing="ij")
+            offsets = torch.stack((xx,yy),-1).reshape(1,-1,2)
+        # Scalar bounds avoid tiny host-to-device tensor copies per block.
         xy = center[:,None,:] + wh[:,None,:]*offsets
-        limit = xy.new_tensor([iw,ih])
-        valid = ((xy>=0)&(xy<limit)).all(-1) & (wh>0).all(-1,keepdim=True)
-        grid = 2*(xy/stride + .5)/xy.new_tensor([w,h])-1
+        x, y = xy.unbind(-1)
+        valid = (x>=0) & (x<iw) & (y>=0) & (y<ih) & (wh>0).all(-1,keepdim=True)
+        grid = torch.stack((2*(x/stride+.5)/w-1, 2*(y/stride+.5)/h-1), -1)
         # One map per image: no expansion to [N,C,H,W].
         samples = F.grid_sample(maps[None].float(), grid[None], mode="bilinear",
                                 padding_mode="border",align_corners=False)[0].permute(1,2,0)
@@ -177,7 +184,7 @@ class ResidualPolicy(nn.Module):
         rm = torch.stack((one,s),1)
         cl = raw[:,:4].masked_fill(~cm,-torch.inf)
         rg = raw[:,4:].masked_fill(~rm,-torch.inf)
-        # Discrete decisions: policy trained by explicit CE only.
+        # Hard choices receive policy supervision only.
         if active:
             sel = self.actions[cl.argmax(1)]
             take_s,take_r,take_reg = sel[:,0],sel[:,1],rg.argmax(1).bool()

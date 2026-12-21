@@ -5,6 +5,7 @@ import json
 from contextlib import contextmanager
 import os
 import random
+from time import perf_counter
 from typing import Dict
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from ..data.dataset import (CocoDetectionDataset, build_eval_transforms,
                             build_train_transforms, collate_fn)
+from ..data.throughput import EpochImages, EpochOrder, pack_train, unpack_train
 from ..metrics import DetectionEvaluator
 from ..models.detectors import build_model
 from ..utils.config import Config, configure_run, save_config
@@ -40,12 +42,12 @@ def _ann_dir(cfg: Config) -> str:
         return path
 
 
-def build_loaders(cfg: Config, logger) -> Dict[str, DataLoader]:
+def build_loaders(cfg: Config, logger, *, fast_io=False) -> Dict[str, DataLoader]:
     ann_dir = _ann_dir(cfg)
     train_ds = CocoDetectionDataset(
         os.path.join(ann_dir, "instances_train.json"),
         transforms=build_train_transforms(cfg.data), skip_empty=bool(cfg.data.get("skip_empty", False)),
-        max_samples=cfg.data.get("max_train_samples"),
+        max_samples=cfg.data.get("max_train_samples"), uint8_images=fast_io,
     )
     val_ds = CocoDetectionDataset(
         os.path.join(ann_dir, "instances_val.json"),
@@ -53,7 +55,7 @@ def build_loaders(cfg: Config, logger) -> Dict[str, DataLoader]:
     )
     if cfg.data.get("train_split") == "trainval":
         extra = CocoDetectionDataset(os.path.join(ann_dir, "instances_val.json"),
-                                     transforms=build_train_transforms(cfg.data),
+                                     transforms=build_train_transforms(cfg.data), uint8_images=fast_io,
                                      skip_empty=bool(cfg.data.get("skip_empty", False)))
         if extra.cat_id_to_label != train_ds.cat_id_to_label or extra.classes != train_ds.classes:
             raise ValueError("Incompatible train/val categories")
@@ -77,10 +79,20 @@ def build_loaders(cfg: Config, logger) -> Dict[str, DataLoader]:
         io["pin_memory"] = True
         if num_workers > 0:
             io["prefetch_factor"] = int(cfg.data.get("prefetch_factor", 2))
+    if fast_io:
+        seed = int(cfg.get("seed", 42))
+        train_loader = DataLoader(
+            EpochImages(train_ds), sampler=EpochOrder(train_ds, seed),
+            generator=torch.Generator().manual_seed(seed),
+            batch_size=batch, num_workers=num_workers, persistent_workers=num_workers > 0,
+            collate_fn=pack_train, drop_last=False, **io)
+    else:
+        train_loader = DataLoader(
+            train_ds, batch_size=batch, shuffle=True, num_workers=num_workers,
+            collate_fn=collate_fn, drop_last=False,
+            **(io if tuned else {"pin_memory": torch.cuda.is_available()}))
     loaders = {
-        "train": DataLoader(train_ds, batch_size=batch, shuffle=True, num_workers=num_workers,
-                            collate_fn=collate_fn, drop_last=False,
-                            **(io if tuned else {"pin_memory": torch.cuda.is_available()})),
+        "train": train_loader,
         "val": DataLoader(val_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
                           shuffle=False, num_workers=num_workers, collate_fn=collate_fn, **io),
         "test": DataLoader(test_ds, batch_size=int(cfg.train.get("eval_batch_size", batch)),
@@ -183,7 +195,8 @@ def _train(cfg: Config) -> Dict:
     device = _device(cfg.train.get("device", "auto"))
     logger.info(f"设备: {device} | 模型: {cfg.model.name} | 数据集: {cfg.data.dataset}")
 
-    built = build_loaders(cfg, logger)
+    fast_io = tuned and cfg.train.get("fast_io", False)
+    built = build_loaders(cfg, logger, fast_io=fast_io)
     loaders, datasets = built["loaders"], built["datasets"]
     train_ds = datasets["train"]
     num_classes = train_ds.num_classes + 1
@@ -278,6 +291,13 @@ def _train(cfg: Config) -> Dict:
     if cfg.model.get("version") == "v2_1":
         loss_keys += ("loss_v21_cls", "loss_v21_reg", "loss_v21_occ")
     if tuned:
+        if fast_io:
+            clock = CsvLogger(os.path.join(out_dir, "throughput.csv"),
+                              ["epoch", "images", "train_seconds", "images_per_second",
+                               "updates_per_second", "skipped_updates", "peak_allocated_mib",
+                               "peak_reserved_mib"])
+            logger.info(f"Packed uint8 input, workers={cfg.data.num_workers}, "
+                        f"persistent={cfg.data.num_workers > 0}, sampler=seed+epoch")
         csv.fieldnames.extend(["updates", "skipped_updates", "peak_train_allocated_mib",
                                "peak_train_reserved_mib", *loss_keys[4:]])
     trainval = cfg.data.get("train_split") == "trainval"
@@ -291,15 +311,23 @@ def _train(cfg: Config) -> Dict:
             torch.cuda.reset_peak_memory_stats(device)
             epoch_start_updates = updates
             optimizer.zero_grad(set_to_none=True)
+        if fast_io:
+            loaders["train"].sampler.epoch = epoch
+            # Bound timings to the train pass. Include I/O, omit validation & saving.
+            torch.cuda.synchronize(device)
+            started = perf_counter()
         timer = Timer()
         totals = torch.zeros(1 + len(loss_keys), device=device)
         seen = 0
         for step, (images, targets) in enumerate(loaders["train"]):
             if max_iters and step >= int(max_iters):
                 break
-            images = [img.to(device, non_blocking=True) for img in images]
-            targets = [{k: (v.to(device) if torch.is_tensor(v) else v) for k, v in t.items()}
-                       for t in targets]
+            if fast_io:
+                images, targets = unpack_train(images, targets, device)
+            else:
+                images = [img.to(device, non_blocking=True) for img in images]
+                targets = [{k: (v.to(device, non_blocking=tuned) if torch.is_tensor(v) else v)
+                            for k, v in t.items()} for t in targets]
             if has_aux:
                 heads.update_step = updates
             with torch.autocast(device_type=device.type, enabled=use_amp):
@@ -346,6 +374,15 @@ def _train(cfg: Config) -> Dict:
             row.update(updates=done, skipped_updates=updates_per_epoch-done,
                        peak_train_allocated_mib=round(torch.cuda.max_memory_allocated(device)/2**20, 1),
                        peak_train_reserved_mib=round(torch.cuda.max_memory_reserved(device)/2**20, 1))
+            if fast_io:
+                # Converting totals to a list above has already synchronized CUDA.
+                seconds = max(perf_counter() - started, 1e-9)
+                clock.log(dict(epoch=epoch + 1, images=seen, train_seconds=seconds,
+                               images_per_second=seen / seconds, updates_per_second=done / seconds,
+                               skipped_updates=row["skipped_updates"],
+                               peak_allocated_mib=row["peak_train_allocated_mib"],
+                               peak_reserved_mib=row["peak_train_reserved_mib"]))
+                logger.info(f"Train throughput {seen / seconds:.2f} images/s ({seconds:.1f}s)")
             logger.info(f"Optimizer updates {done}/{updates_per_epoch}, "
                         f"peak allocated {row['peak_train_allocated_mib']} MiB, "
                         f"reserved {row['peak_train_reserved_mib']} MiB")

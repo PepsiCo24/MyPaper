@@ -69,7 +69,10 @@ def _check_single_gpu(t, d):
         raise ValueError("Single-GPU study requires batch_size * accumulate == 8")
     if t.get("amp") is not True or type(t.get("tf32")) is not bool:
         raise ValueError("RTX 4090 requires AMP and an explicit TF32 setting")
-    for key, value, minimum in (("eval_batch_size", t.get("eval_batch_size"), 1),
+    if type(t.get("fast_io", False)) is not bool:
+        raise ValueError("train.fast_io must be boolean")
+    for key, value, minimum in (("tta_batch_size", t.get("tta_batch_size", 1), 1),
+                                 ("eval_batch_size", t.get("eval_batch_size"), 1),
                                  ("num_workers", d.get("num_workers"), 0),
                                  ("prefetch_factor", d.get("prefetch_factor", 2), 1)):
         if type(value) is not int or value < minimum:
@@ -147,6 +150,8 @@ def initialize(cfg, model, classes):
         if previous.get("hardware_profile") or t.get("hardware_profile"):
             if any(previous.get(k) != t.get(k) for k in ("hardware_profile", "tf32", "amp")):
                 raise ValueError("Do not mix hardware/precision protocols across training runs")
+            if previous.get("fast_io", False) != t.get("fast_io", False):
+                raise ValueError("Keep the same training input profile on resume and transfer")
             if resume and (state["config"]["model"].get("roi_chunk") != cfg.model.roi_chunk
                            or state["config"]["data"].get("num_workers") != cfg.data.num_workers
                            or previous.get("eval_batch_size") != t.eval_batch_size):

@@ -140,7 +140,9 @@ class CocoDetectionDataset(Dataset):
     """读取 COCO 格式标注, 输出 torchvision detection 模型的 (image, target)。"""
 
     def __init__(self, ann_file: str, transforms=None, skip_empty: bool = False,
-                 max_samples: Optional[int] = None, min_box: float = 1.0):
+                 max_samples: Optional[int] = None, min_box: float = 1.0, *,
+                 uint8_images: bool = False):
+        self.uint8_images = uint8_images
         with open(ann_file, "r", encoding="utf-8") as fp:
             self.coco = json.load(fp)
         self.root = self.coco.get("info", {}).get("image_root") or os.path.dirname(ann_file)
@@ -199,6 +201,9 @@ class CocoDetectionDataset(Dataset):
             "orig_size": torch.tensor([h0, w0], dtype=torch.int64),
             "size": torch.tensor(img.shape[:2], dtype=torch.int64),
         }
+        if self.uint8_images:
+            # PIL transforms have finished. Normalize once per batch on the GPU.
+            return torch.from_numpy(np.ascontiguousarray(img.transpose(2, 0, 1))), target
         return _to_tensor(img), target
 
 
