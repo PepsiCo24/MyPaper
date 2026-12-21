@@ -1,9 +1,0 @@
-# YOLOv8 基线 (Ultralytics), 供 rsdet.tools.train_yolo 使用
-annotations: ../datasets/DIOR/coco
-out: ../datasets/yolo_format/DIOR
-model: yolov8n.pt
-epochs: 100
-imgsz: 640
-batch: 16
-project: runs/yolo
-name: dior_yolov8n

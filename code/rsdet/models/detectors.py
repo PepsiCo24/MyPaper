@@ -1,4 +1,4 @@
-"""检测模型构建: Faster R-CNN / RetinaNet / SSD / 本文方法。"""
+"""检测模型构建: Faster R-CNN / RetinaNet / 本文方法。"""
 from __future__ import annotations
 
 from functools import partial
@@ -6,7 +6,7 @@ from typing import Dict, List
 
 import torch
 import torch.nn as nn
-from torchvision.models.detection import FasterRCNN, RetinaNet, SSD300_VGG16_Weights, ssd300_vgg16
+from torchvision.models.detection import FasterRCNN, RetinaNet
 from torchvision.models.detection.anchor_utils import AnchorGenerator
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor, TwoMLPHead
 from torchvision.models.detection.retinanet import RetinaNetHead
@@ -108,11 +108,6 @@ def build_model(cfg: Dict, num_classes: int) -> nn.Module:
         backbone = build_backbone({**cfg, "attention": "none", "asff": False, "context": False,
                                    "backbone_pretrained": use_pretrained})
         return _one_stage(backbone, num_classes, min_size, max_size, anchors, ratios)
-
-    if name in ("ssd", "ssd300"):
-        model = ssd300_vgg16(weights=SSD300_VGG16_Weights.COCO_V1 if pretrained == "coco" else None,
-                             num_classes=num_classes)
-        return model
 
     if name in ("ours", "ours_fasterrcnn", "ours_two_stage", "proposed"):
         backbone = build_backbone({**cfg, "backbone_pretrained": use_pretrained})

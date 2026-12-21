@@ -9,5 +9,3 @@ scipy>=1.10
 pycocotools>=2.0.6
 opencv-python-headless>=4.8
 matplotlib>=3.7
-# 可选: YOLOv8 基线
-# ultralytics>=8.0

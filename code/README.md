@@ -4,8 +4,6 @@
 
 正式训练从 code 目录执行。请预先安装 CUDA 版 PyTorch、torchvision 和 requirements.txt 中的依赖。Windows 脚本优先使用 code/.venv/Scripts/python.exe，否则使用当前环境的 python。正式实验需选择单张 CUDA 显卡。
 
-
-
 数据统一放在仓库根目录的 `datasets/`：
 
 ```
@@ -32,7 +30,6 @@ python -m rsdet.tools.prepare_data --dataset all
 输出：`instances_{train,val,test}.json`、`instances_all.json`、`stats.json`
 （含类别分布、small/medium/large 目标占比，可直接用于论文表 1）。
 
-
 已有完整标注时请跳过数据准备，避免重建固定划分。
 
 ## 正式实验
@@ -52,7 +49,7 @@ python -m rsdet.tools.prepare_data --dataset all
 .\scripts\run_all.ps1
 ```
 
-指定单个变体时使用 -Variant，允许 full、v2_control、no_scene、no_cbam、no_asff、no_context。各阶段主配置独立继承 configs/base.yaml。对照、基线及快速检查配置均不代表独立发布版本。CPU 冒烟配置仅供调试。
+指定单个变体时使用 -Variant，允许 full、v2_control、no_scene、no_cbam、no_asff、no_context。各阶段主配置独立继承 configs/base.yaml。`v2_control` 是 v2.1 的同协议对照。分组消融统一使用 `scripts/05_ablation.ps1`。Faster R-CNN、RetinaNet 和 Ours-1stage 配置供基线对比使用，CPU 冒烟配置仅供调试。
 
 脚本遇错即停，不清理已有结果。续训用 python -m rsdet.tools.train --config 对应阶段配置 --resume 对应阶段断点。若 DIOR 第一阶段已完成，请直接使用对应的 dior_800 配置。
 
