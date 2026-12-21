@@ -2,7 +2,7 @@
 
 Usage:
   python -m rsdet.tools.audit dataset --ann-dir ..\\datasets\\DIOR\\coco --out runs/E01_audit/DIOR
-  python -m rsdet.tools.audit model   --config configs\\hrrsd_ours.yaml --out runs/E01_audit/model
+  python -m rsdet.tools.audit model   --config configs/v21/hrrsd_640_full.yaml --out runs/E01_audit/model
   python -m rsdet.tools.audit metrics --out runs/E01_audit/metrics
 """
 from __future__ import annotations

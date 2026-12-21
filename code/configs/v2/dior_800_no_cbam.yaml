@@ -1,2 +1,0 @@
-_base_: dior_800_full.yaml
-model: {attention: none}

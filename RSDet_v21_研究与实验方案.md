@@ -194,4 +194,4 @@ python -m rsdet.tools.evaluate_tta_ms --config configs/v21/dior_800_full.yaml --
 python -m rsdet.tools.evaluate_tta_ms --config configs/v21/hrrsd_640_full.yaml --weights "${HRRSD_LAST:?}" --split test --scales 640 --flip --iou 0.5 --out results/v21_4090_hrrsd_full.json
 ```
 
-DIOR_BEST 对应 dior_800/best_map50.pth，HRRSD_LAST 对应 hrrsd_640/last_model.pth。其他变体应独立更换输出文件名。原版运行仍使用 configs/v2/ 和各自匹配权重，不允许改名冒用。新增损失只在 v2_1 启用，默认风险系数仍为零。用户未授权执行，接入仅经过静态阅读，显存、延迟、数值稳定性以及真实增益均待验证。
+DIOR_BEST 对应 dior_800/best_map50.pth，HRRSD_LAST 对应 hrrsd_640/last_model.pth。其他变体应独立更换输出文件名。v2_control 仅作为本实验的同协议对照。原版结果只作历史参考，不可混用权重。新增损失只在 v2_1 启用，默认风险系数仍为零。用户未授权执行，接入仅经过静态阅读，显存、延迟、数值稳定性以及真实增益均待验证。

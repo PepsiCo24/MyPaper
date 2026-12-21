@@ -1,12 +1,4 @@
-"""``python -m rsdet.tools.ablation``: 批量消融实验。
-
-配置示例 (configs/ablation_dior.yaml)::
-
-    base: dior_ours.yaml
-    variants:
-      - {name: full, overrides: {}}
-      - {name: no_attention, overrides: {model.attention: none}}
-"""
+"""Generic custom suite runner. Use scripts/05_ablation.ps1 for the frozen v2.1 study."""
 from __future__ import annotations
 
 import argparse

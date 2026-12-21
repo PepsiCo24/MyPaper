@@ -1,6 +1,6 @@
-# 消融实验
-param([string]$Dataset = "dior")
-$ErrorActionPreference = "Stop"
-Set-Location (Split-Path $PSScriptRoot -Parent)
-& .\.venv\Scripts\Activate.ps1
-python -m rsdet.tools.ablation --config "configs/ablation_$Dataset.yaml" --out "results/ablation/$Dataset"
+param([ValidateSet('DIOR','HRRSD')][string]$Dataset = 'DIOR')
+$ErrorActionPreference = 'Stop'
+$scriptName = if ($Dataset -eq 'DIOR') { '02_train_dior.ps1' } else { '03_train_hrrsd.ps1' }
+foreach ($variant in 'no_cbam','no_asff','no_context') {
+    & (Join-Path $PSScriptRoot $scriptName) -Variant $variant
+}

@@ -1,8 +1,25 @@
-_base_: ../v2/dior_800_full.yaml
-# Shared by all six variants of this stage, including v2_control.
-data: {num_workers: 4, prefetch_factor: 2}
-model: {version: v2_1, roi_chunk: 64}
+_base_: ../base.yaml
+# One complete v2.1 stage; the five sibling variants inherit this file.
+data:
+  dataset: DIOR
+  train_split: train
+  expected_train: 18770
+  skip_empty: false
+  train_size: [800, 800]
+  test_size: [800, 800]
+  num_workers: 4
+  prefetch_factor: 2
+model:
+  version: v2_1
+  backbone: resnet50
+  size: 800
+  aspect_ratios: [0.25, 0.5, 1.0, 2.0, 4.0]
+  roi_chunk: 64
 train:
+  stage: dior_800
+  epochs: 40
+  output_dir: results
+  frozen_protocol: true
   study21: true
   selection_metric: AP50
   eval_test: false

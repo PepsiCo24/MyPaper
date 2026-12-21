@@ -1,2 +1,0 @@
-_base_: dior_640_full.yaml
-model: {asff: false}

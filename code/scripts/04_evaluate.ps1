@@ -1,14 +1,18 @@
-# 评估 + 绘图
-param([string]$Dataset = "DIOR", [string]$Exp = "ours")
-$ErrorActionPreference = "Stop"
-Set-Location (Split-Path $PSScriptRoot -Parent)
-& .\.venv\Scripts\Activate.ps1
-
-$cfg = "configs/" + $Dataset.ToLower() + "_" + $Exp + ".yaml"
-$w   = "results/$Dataset/$Exp/best_model.pth"
-python -m rsdet.tools.evaluate --config $cfg --weights $w --split test --save-preds
-python -m rsdet.tools.plot_curves --csv "results/$Dataset/$Exp/metrics.csv" `
-    --out "results/$Dataset/$Exp/curves.png"
-python -m rsdet.tools.plot_pr_curve --preds "results/$Dataset/$Exp/eval_test_preds.json" `
-    --gt "../datasets/$Dataset/annotations/instances_test.json" `
-    --out "results/$Dataset/$Exp/pr_curve.png"
+param(
+    [Parameter(Mandatory)][ValidateSet('DIOR','HRRSD')][string]$Dataset,
+    [Parameter(Mandatory)][string]$Weights,
+    [Parameter(Mandatory)][string]$Out,
+    [ValidateSet('full','no_scene','v2_control','no_cbam','no_asff','no_context')][string]$Variant = 'full'
+)
+$Weights = (Resolve-Path -LiteralPath $Weights -ErrorAction Stop).Path
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+$ErrorActionPreference = 'Stop'
+$python = Join-Path $PSScriptRoot '../.venv/Scripts/python.exe'
+if (!(Test-Path -LiteralPath $python)) { $python = 'python' }
+Push-Location (Split-Path $PSScriptRoot -Parent)
+try {
+    $stage = if ($Dataset -eq 'DIOR') { 'dior_800' } else { 'hrrsd_640' }
+    $config = "configs/v21/$($stage)_$Variant.yaml"
+    & $python -m rsdet.tools.evaluate_tta_ms --config $config --weights $Weights --split test --flip --iou 0.5 --out $Out
+    if ($LASTEXITCODE -ne 0) { throw "Evaluation failed: $config ($LASTEXITCODE)" }
+} finally { Pop-Location }

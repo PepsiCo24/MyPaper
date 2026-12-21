@@ -10,6 +10,10 @@ data:
   max_test_samples: 32
   augment: {random_scale: false, color_jitter: 0.0, blur_prob: 0.0}
 model:
+  version: v2_1
+  aux_warmup_steps: 1
+  gain_interval: 1
+  action_start: 3
   name: ours_fasterrcnn
   backbone: resnet18
   size: 320
